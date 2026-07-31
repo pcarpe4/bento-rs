@@ -184,10 +184,9 @@ pub fn load_stream(path: &std::path::Path) -> Result<StreamConf> {
     parse_stream(&raw)
 }
 
-/// Loads every `*.yaml`/`*.yml` in a directory as an independent stream,
-/// named by file stem.
-pub fn load_streams_dir(dir: &std::path::Path) -> Result<Vec<(String, StreamConf)>> {
-    let mut streams = Vec::new();
+/// Lists every `*.yaml`/`*.yml` in a directory, named by file stem and
+/// sorted by path.
+pub fn stream_files(dir: &std::path::Path) -> Result<Vec<(String, std::path::PathBuf)>> {
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("failed to read streams directory {}", dir.display()))?;
     let mut paths: Vec<_> = entries
@@ -201,18 +200,29 @@ pub fn load_streams_dir(dir: &std::path::Path) -> Result<Vec<(String, StreamConf
         })
         .collect();
     paths.sort();
+    if paths.is_empty() {
+        bail!("no *.yaml stream configs found in {}", dir.display());
+    }
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("stream")
+                .to_string();
+            (name, path)
+        })
+        .collect())
+}
 
-    for path in paths {
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("stream")
-            .to_string();
+/// Loads every `*.yaml`/`*.yml` in a directory as an independent stream,
+/// named by file stem.
+pub fn load_streams_dir(dir: &std::path::Path) -> Result<Vec<(String, StreamConf)>> {
+    let mut streams = Vec::new();
+    for (name, path) in stream_files(dir)? {
         let conf = load_stream(&path).with_context(|| format!("stream {}", path.display()))?;
         streams.push((name, conf));
-    }
-    if streams.is_empty() {
-        bail!("no *.yaml stream configs found in {}", dir.display());
     }
     Ok(streams)
 }

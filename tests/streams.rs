@@ -576,3 +576,107 @@ async fn metrics_endpoint_reports_counters() {
     assert!(scraped.contains("bento_output_batches{stream=\""));
     assert!(ping.unwrap().contains("pong"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_api_manages_streams_at_runtime() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir = std::env::temp_dir().join(format!("bento-rs-test-api-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let idle_stream =
+        "input:\n  generate:\n    json: {a: 1}\n    interval: 10s\noutput:\n  discard: {}\n";
+    std::fs::write(dir.join("initial.yaml"), idle_stream).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args([
+            "streams",
+            dir.to_str().unwrap(),
+            "--api",
+            &format!("127.0.0.1:{port}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    async fn request(addr: &str, method: &str, path: &str, body: &str) -> Option<String> {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.ok()?;
+        conn.write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .ok()?;
+        let mut response = Vec::new();
+        conn.read_to_end(&mut response).await.ok()?;
+        Some(String::from_utf8_lossy(&response).to_string())
+    }
+
+    let addr = format!("127.0.0.1:{port}");
+    let mut up = false;
+    for _ in 0..100 {
+        if request(&addr, "GET", "/ping", "")
+            .await
+            .is_some_and(|r| r.contains("pong"))
+        {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(up, "streams API never started");
+
+    let list = request(&addr, "GET", "/streams", "").await.unwrap();
+    assert!(list.contains("\"initial\""), "got: {list}");
+    assert!(list.contains("\"active\":true"), "got: {list}");
+
+    let created = request(&addr, "POST", "/streams/added", idle_stream)
+        .await
+        .unwrap();
+    assert!(created.starts_with("HTTP/1.1 200"), "got: {created}");
+
+    let dup = request(&addr, "POST", "/streams/added", idle_stream)
+        .await
+        .unwrap();
+    assert!(dup.starts_with("HTTP/1.1 400"), "got: {dup}");
+
+    let bad = request(
+        &addr,
+        "POST",
+        "/streams/broken",
+        "input:\n  kafka: {}\noutput:\n  stdout: {}\n",
+    )
+    .await
+    .unwrap();
+    assert!(bad.starts_with("HTTP/1.1 400"), "got: {bad}");
+    assert!(bad.contains("unknown input"), "got: {bad}");
+
+    let fetched = request(&addr, "GET", "/streams/added", "").await.unwrap();
+    assert!(
+        fetched.contains("\"input_type\":\"generate\""),
+        "got: {fetched}"
+    );
+    assert!(fetched.contains("\"config\":"), "got: {fetched}");
+
+    let updated = request(&addr, "PUT", "/streams/added", idle_stream)
+        .await
+        .unwrap();
+    assert!(updated.starts_with("HTTP/1.1 200"), "got: {updated}");
+
+    let deleted = request(&addr, "DELETE", "/streams/added", "")
+        .await
+        .unwrap();
+    assert!(deleted.starts_with("HTTP/1.1 200"), "got: {deleted}");
+    let gone = request(&addr, "GET", "/streams/added", "").await.unwrap();
+    assert!(gone.starts_with("HTTP/1.1 404"), "got: {gone}");
+
+    child.kill().unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

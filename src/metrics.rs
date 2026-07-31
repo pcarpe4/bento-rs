@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::inputs::http_server::{read_request, response, response_with};
+use crate::httputil::{read_request, response, response_with};
 
 #[derive(Default)]
 pub struct StreamMetrics {

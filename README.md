@@ -42,6 +42,26 @@ counters at `/metrics` (per stream: `bento_input_received`,
 `bento_output_sent`, `bento_output_batches`, `bento_input_errors`,
 `bento_output_errors`) and a `/ping` liveness check.
 
+## Streams REST API
+
+`streams` mode accepts `--api <host:port>`, which serves a management API
+and keeps the process running even when every stream has finished:
+
+```bash
+bento-rs streams ./streams/ --api 127.0.0.1:4196 --metrics 127.0.0.1:4197
+
+curl localhost:4196/streams                          # all streams + status
+curl -X POST localhost:4196/streams/foo -d @foo.yaml # add a stream
+curl localhost:4196/streams/foo                      # status + config
+curl -X PUT localhost:4196/streams/foo -d @foo.yaml  # replace it
+curl -X DELETE localhost:4196/streams/foo            # stop and remove it
+```
+
+Each stream has its own shutdown handle, so removing or replacing one
+drains it (its in-flight batch finishes delivering) without touching the
+others. `GET /streams/{name}` returns the config as submitted — before
+`${VAR}` expansion — so resolved secrets are never readable back.
+
 Streams mode gives file-per-job modularity: each YAML file in the directory
 is an independent stream named by its file stem, polled on its own interval.
 
@@ -153,7 +173,8 @@ features not yet ported, roughly in intended order:
       `stdin` and `http_server`; file tailing and broker consumers to come
 - [ ] **Bloblang** — the `mapping` language; the `filter`/`set`/`select`
       processors are a placeholder for a real expression language
-- [ ] **Streams REST API** — runtime add/remove/update of streams
+- [x] **Streams REST API** — `--api` serves add/get/update/remove at
+      `/streams[/{name}]`
 - [ ] **Buffers** — durable on-disk buffering between input and output
 - [x] **Batching controls** — count/period shaping on streaming inputs;
       byte-size and expression-based flushing to come
