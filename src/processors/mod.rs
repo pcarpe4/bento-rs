@@ -2,11 +2,54 @@
 //! (implement `Processor`, expose a `new` factory) plus one line in
 //! `Registry::builtin`.
 
+pub mod dedupe;
 pub mod filter;
+pub mod http;
+pub mod log;
 pub mod remove;
 pub mod select;
 pub mod set;
 pub mod set_meta;
+pub mod sleep;
+pub mod split;
+
+/// Substitutes every `${meta:key}` and `${data:path.to.field}` occurrence
+/// in a string with the message's metadata / data values. Unknown keys
+/// expand to an empty string; anything else is copied through.
+pub(crate) fn interpolate(template: &str, msg: &crate::message::Message) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find('}') {
+            Some(end) => {
+                let inner = &after[..end];
+                if let Some(key) = inner.strip_prefix("meta:") {
+                    out.push_str(msg.meta.get(key).map(String::as_str).unwrap_or_default());
+                } else if let Some(path) = inner.strip_prefix("data:") {
+                    if let Some(value) = get_path(&msg.data, path) {
+                        match value {
+                            serde_json::Value::String(s) => out.push_str(s),
+                            other => out.push_str(&other.to_string()),
+                        }
+                    }
+                } else {
+                    out.push_str("${");
+                    out.push_str(inner);
+                    out.push('}');
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str("${");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 /// Looks up a dot-separated path (e.g. "status.phase") in a JSON value.
 pub(crate) fn get_path<'a>(

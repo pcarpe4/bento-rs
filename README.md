@@ -44,25 +44,38 @@ is an independent stream named by its file stem, polled on its own interval.
 
 | Inputs         | |
 |----------------|---|
+| `file`         | Reads local files as JSON lines (or one JSON document per file) |
 | `generate`     | Emits a static JSON document per poll (testing/heartbeat) |
 | `http_client`  | Polls JSON HTTP/REST endpoints (basic auth, custom headers) |
 | `redfish`      | BMC hardware inventory via Redfish (Dell iDRAC, HPE iLO, ...) with collection expansion |
 | `openshift_oc` | OpenShift/Kubernetes resources via the `oc`/`kubectl` CLI |
+| `subprocess`   | Runs a command per poll, one message per stdout line |
 | `vcenter`      | VMware vCenter inventory via the vSphere Automation REST API (7.0+) |
 
 | Processors | |
 |------------|---|
+| `dedupe`   | Drop messages whose key at a path was already seen (in-memory, FIFO-capped) |
 | `filter`   | Keep messages where a dot-path exists / equals a value |
+| `http`     | Per-message HTTP request: enrich at `result_path` or replace the payload |
+| `log`      | Log a line per message (interpolated), leaving the batch untouched |
 | `select`   | Project messages down to a set of paths |
 | `set`      | Set a field (supports `${meta:key}` interpolation) |
 | `remove`   | Remove fields |
 | `set_meta` | Set a metadata key (supports `${data:path}` interpolation) |
+| `sleep`    | Pause per batch — a crude throttle |
+| `split`    | Explode an array field into one message per element |
 
 | Outputs       | |
 |---------------|---|
+| `broker`      | Fan out every batch to a list of child outputs |
+| `discard`     | Drop everything (side-effect-only pipelines) |
+| `file`        | Append JSON lines to a file |
 | `stdout`      | JSON lines |
 | `http_client` | POST batches as JSON |
 | `mongodb`     | Insert documents (metadata under `_meta`) |
+
+`log` and `http` templates interpolate `${meta:key}` and `${data:path}`
+anywhere in the string.
 
 Every message carries `meta.stream` and `meta.input_type` plus
 input-specific metadata. `${VAR}` in configs expands from the environment.
@@ -114,7 +127,8 @@ features not yet ported, roughly in intended order:
 - [ ] **Metrics** — Prometheus exporter and per-stream counters
 - [ ] **Broker connectors** — Kafka, NATS, AMQP, MQTT inputs/outputs
 - [ ] **Caches & rate limits** — shared named resources
-- [ ] **Output switch/broker** — fan-out and conditional routing
+- [x] **Output broker** — `broker` fan-out landed; conditional `switch`
+      routing still to do
 
 Contributions to any box above are welcome — the component registry means
 most of them land as self-contained modules.

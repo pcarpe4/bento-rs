@@ -2,10 +2,12 @@
 //! `Input`, expose a `new` factory) plus one line in `Registry::builtin`.
 //! All polling inputs accept an `interval` field ("0s" = poll once).
 
+pub mod file;
 pub mod generate;
 pub mod http_client;
 pub mod openshift_oc;
 pub mod redfish;
+pub mod subprocess;
 pub mod vcenter;
 
 use std::time::Duration;

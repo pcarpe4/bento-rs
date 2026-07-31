@@ -237,3 +237,178 @@ fn lint_accepts_valid_and_rejects_unknown_component() {
     assert!(!fail.status.success());
     assert!(String::from_utf8_lossy(&fail.stderr).contains("unknown input"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_input_reads_json_lines() {
+    let data_path = std::env::temp_dir()
+        .join(format!("bento-rs-test-data-{}.jsonl", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    std::fs::write(&data_path, "{\"host\":\"n1\"}\n\nplain text\n").unwrap();
+
+    let config = format!(
+        r#"
+input:
+  file:
+    paths: [{data_path}]
+    interval: 0s
+output:
+  stdout: {{}}
+"#
+    );
+    let lines = tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_file(&data_path);
+
+    assert_eq!(lines.len(), 2, "empty line skipped");
+    assert_eq!(lines[0]["data"]["host"], "n1");
+    assert_eq!(lines[1]["data"]["raw"], "plain text");
+    assert_eq!(lines[0]["meta"]["input_type"], "file");
+    assert!(lines[0]["meta"]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with(".jsonl"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subprocess_input_parses_stdout() {
+    let lines = tokio::task::spawn_blocking(|| {
+        run_stream(
+            r#"
+input:
+  subprocess:
+    name: echo
+    args: ['{"host":"n1"}']
+    interval: 0s
+output:
+  stdout: {}
+"#,
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["data"]["host"], "n1");
+    assert_eq!(lines[0]["meta"]["command"], "echo");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_explodes_array_field() {
+    let lines = tokio::task::spawn_blocking(|| {
+        run_stream(
+            r#"
+input:
+  generate:
+    json: {items: [{id: a}, {id: b}], source: inventory}
+    interval: 0s
+pipeline:
+  processors:
+    - set_meta:
+        key: source
+        value: "${data:source}"
+    - split:
+        path: items
+output:
+  stdout: {}
+"#,
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["data"]["id"], "a");
+    assert_eq!(lines[1]["data"]["id"], "b");
+    assert_eq!(lines[0]["meta"]["source"], "inventory", "meta inherited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dedupe_drops_repeated_keys() {
+    let lines = tokio::task::spawn_blocking(|| {
+        run_stream(
+            r#"
+input:
+  generate:
+    json: {serial: SN-1}
+    count: 3
+    interval: 0s
+pipeline:
+  processors:
+    - dedupe:
+        path: serial
+output:
+  stdout: {}
+"#,
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["data"]["serial"], "SN-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_processor_enriches_messages() {
+    let base = spawn_server(vec![("/racks/n1", r#"{"rack":"r7"}"#.to_string())]).await;
+
+    let lines = tokio::task::spawn_blocking(move || {
+        run_stream(&format!(
+            r#"
+input:
+  generate:
+    json: {{host: n1}}
+    interval: 0s
+pipeline:
+  processors:
+    - http:
+        url: "{base}/racks/${{data:host}}"
+        verb: GET
+        result_path: location
+output:
+  stdout: {{}}
+"#
+        ))
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["data"]["host"], "n1", "original data kept");
+    assert_eq!(lines[0]["data"]["location"]["rack"], "r7");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_fans_out_to_file_and_stdout() {
+    let out_path = std::env::temp_dir()
+        .join(format!("bento-rs-test-out-{}.jsonl", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let _ = std::fs::remove_file(&out_path);
+
+    let config = format!(
+        r#"
+input:
+  generate:
+    json: {{host: n1}}
+    interval: 0s
+output:
+  broker:
+    outputs:
+      - stdout: {{}}
+      - file:
+          path: {out_path}
+"#
+    );
+    let lines = tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+
+    assert_eq!(lines.len(), 1, "stdout child got the batch");
+    let written = std::fs::read_to_string(&out_path).unwrap();
+    let _ = std::fs::remove_file(&out_path);
+    let msg: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+    assert_eq!(msg["data"]["host"], "n1", "file child got the batch");
+}

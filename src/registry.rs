@@ -48,18 +48,28 @@ impl Registry {
             outputs: BTreeMap::new(),
         };
 
+        r.register_input("file", crate::inputs::file::new);
         r.register_input("generate", crate::inputs::generate::new);
         r.register_input("http_client", crate::inputs::http_client::new);
         r.register_input("redfish", crate::inputs::redfish::new);
         r.register_input("openshift_oc", crate::inputs::openshift_oc::new);
+        r.register_input("subprocess", crate::inputs::subprocess::new);
         r.register_input("vcenter", crate::inputs::vcenter::new);
 
+        r.register_processor("dedupe", crate::processors::dedupe::new);
         r.register_processor("filter", crate::processors::filter::new);
+        r.register_processor("http", crate::processors::http::new);
+        r.register_processor("log", crate::processors::log::new);
         r.register_processor("select", crate::processors::select::new);
         r.register_processor("set", crate::processors::set::new);
         r.register_processor("remove", crate::processors::remove::new);
         r.register_processor("set_meta", crate::processors::set_meta::new);
+        r.register_processor("sleep", crate::processors::sleep::new);
+        r.register_processor("split", crate::processors::split::new);
 
+        r.register_output("broker", crate::outputs::broker::new);
+        r.register_output("discard", crate::outputs::discard::new);
+        r.register_output("file", crate::outputs::file::new);
         r.register_output("stdout", crate::outputs::stdout::new);
         r.register_output("http_client", crate::outputs::http_client::new);
         r.register_output("mongodb", crate::outputs::mongodb::new);
