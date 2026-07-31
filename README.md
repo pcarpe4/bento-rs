@@ -37,6 +37,11 @@ bento-rs lint stream.yaml     # validate a config without running it
 bento-rs list                 # print registered component types
 ```
 
+`run` and `streams` accept `--metrics <host:port>` to serve Prometheus
+counters at `/metrics` (per stream: `bento_input_received`,
+`bento_output_sent`, `bento_output_batches`, `bento_input_errors`,
+`bento_output_errors`) and a `/ping` liveness check.
+
 Streams mode gives file-per-job modularity: each YAML file in the directory
 is an independent stream named by its file stem, polled on its own interval.
 
@@ -55,7 +60,23 @@ is an independent stream named by its file stem, polled on its own interval.
 | `vcenter`      | VMware vCenter inventory via the vSphere Automation REST API (7.0+) |
 
 Streaming inputs run continuously instead of on an `interval`, and the
-stream ends when they are exhausted (e.g. EOF on stdin).
+stream ends when they are exhausted (e.g. EOF on stdin). They also accept
+a `batching` block that buffers messages into larger output writes —
+flushed once `count` messages accumulate and/or `period` elapses since the
+first buffered message, whichever comes first:
+
+```yaml
+input:
+  http_server:
+    address: 0.0.0.0:4195
+    batching:
+      count: 50
+      period: 2s
+```
+
+Acknowledgements respect batching: an `http_server` client only gets its
+200 after the flush containing its messages is written. Polling inputs
+don't take `batching`; they already deliver one batch per poll.
 
 | Processors | |
 |------------|---|
@@ -134,8 +155,9 @@ features not yet ported, roughly in intended order:
       processors are a placeholder for a real expression language
 - [ ] **Streams REST API** — runtime add/remove/update of streams
 - [ ] **Buffers** — durable on-disk buffering between input and output
-- [ ] **Batching controls** — count/period/size-based batch shaping
-- [ ] **Metrics** — Prometheus exporter and per-stream counters
+- [x] **Batching controls** — count/period shaping on streaming inputs;
+      byte-size and expression-based flushing to come
+- [x] **Metrics** — Prometheus `/metrics` + `/ping` via `--metrics`
 - [ ] **Broker connectors** — Kafka, NATS, AMQP, MQTT inputs/outputs
 - [ ] **Caches & rate limits** — shared named resources
 - [x] **Output broker** — `broker` fan-out landed; conditional `switch`

@@ -155,8 +155,9 @@ async fn receive(body: &[u8], peer: SocketAddr, tx: &mpsc::Sender<Transaction>) 
 }
 
 /// Reads an HTTP/1.1 request: the header block, then a body of exactly
-/// Content-Length bytes (capped at 4 MiB).
-async fn read_request(conn: &mut TcpStream) -> Result<(String, String, Vec<u8>)> {
+/// Content-Length bytes (capped at 4 MiB). Shared with the metrics
+/// endpoint.
+pub(crate) async fn read_request(conn: &mut TcpStream) -> Result<(String, String, Vec<u8>)> {
     const MAX_REQUEST: usize = 4 << 20;
     let mut buf = Vec::with_capacity(8192);
     let header_end = loop {
@@ -206,9 +207,13 @@ async fn read_request(conn: &mut TcpStream) -> Result<(String, String, Vec<u8>)>
     Ok((method, req_path, body))
 }
 
-fn response(code: u16, reason: &str, body: &str) -> String {
+pub(crate) fn response(code: u16, reason: &str, body: &str) -> String {
+    response_with(code, reason, "application/json", body)
+}
+
+pub(crate) fn response_with(code: u16, reason: &str, content_type: &str, body: &str) -> String {
     format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }

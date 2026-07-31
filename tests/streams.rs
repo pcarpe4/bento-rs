@@ -518,3 +518,61 @@ async fn http_server_input_acks_after_delivery() {
         .unwrap()
         .starts_with("127.0.0.1"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_endpoint_reports_counters() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (config_path, _f) = write_temp_config(
+        "input:\n  generate:\n    json: {a: 1}\n    interval: 10s\noutput:\n  stdout: {}\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args([
+            "run",
+            &config_path,
+            "--metrics",
+            &format!("127.0.0.1:{port}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    async fn get(addr: &str, path: &str) -> Option<String> {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.ok()?;
+        conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n").as_bytes())
+            .await
+            .ok()?;
+        let mut response = Vec::new();
+        conn.read_to_end(&mut response).await.ok()?;
+        Some(String::from_utf8_lossy(&response).to_string())
+    }
+
+    let addr = format!("127.0.0.1:{port}");
+    let mut scraped = None;
+    for _ in 0..100 {
+        // The first generate poll runs immediately; wait until its
+        // delivery shows up in the scrape.
+        if let Some(body) = get(&addr, "/metrics").await {
+            if body.contains("bento_output_sent{stream=\"") && body.contains("\"} 1") {
+                scraped = Some(body);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let ping = get(&addr, "/ping").await;
+
+    child.kill().unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&config_path);
+
+    let scraped = scraped.expect("metrics never reported a delivered batch");
+    assert!(scraped.starts_with("HTTP/1.1 200"), "got: {scraped}");
+    assert!(scraped.contains("# TYPE bento_input_received counter"));
+    assert!(scraped.contains("bento_output_batches{stream=\""));
+    assert!(ping.unwrap().contains("pong"));
+}

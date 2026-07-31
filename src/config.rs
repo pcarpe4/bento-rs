@@ -131,6 +131,47 @@ pub fn interval_from(cfg: &serde_yaml::Value) -> Result<Duration> {
     }
 }
 
+/// Batch shaping for streaming inputs: flush the buffered messages once
+/// `count` have accumulated or `period` has elapsed since the first one,
+/// whichever comes first.
+#[derive(Debug, Clone)]
+pub struct Batching {
+    pub count: usize,
+    pub period: Option<Duration>,
+}
+
+/// Reads the optional `batching` block shared by all streaming inputs.
+pub fn batching_from(cfg: &serde_yaml::Value) -> Result<Option<Batching>> {
+    let Some(raw) = cfg.get("batching") else {
+        return Ok(None);
+    };
+    #[derive(Deserialize)]
+    struct RawBatching {
+        #[serde(default)]
+        count: usize,
+        #[serde(default)]
+        period: Option<String>,
+    }
+    let raw: RawBatching =
+        serde_yaml::from_value(raw.clone()).context("invalid batching config")?;
+    let period = raw
+        .period
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+        .context("invalid batching period")?;
+    if period.is_some_and(|p| p.is_zero()) {
+        bail!("batching period must be greater than zero");
+    }
+    if raw.count == 0 && period.is_none() {
+        bail!("batching requires \"count\" and/or \"period\"");
+    }
+    Ok(Some(Batching {
+        count: raw.count,
+        period,
+    }))
+}
+
 /// Parses a stream config (after env expansion).
 pub fn parse_stream(raw: &str) -> Result<StreamConf> {
     serde_yaml::from_str(&expand_env(raw)).context("failed to parse stream config")
