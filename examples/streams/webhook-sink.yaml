@@ -1,0 +1,17 @@
+# Webhook receiver: accepts POSTed JSON and lands it in MongoDB. The HTTP
+# 200 is only returned once the batch is written, so senders can retry on
+# anything else and get at-least-once delivery end to end.
+input:
+  http_server:
+    address: 0.0.0.0:4195
+    path: /events
+pipeline:
+  processors:
+    - set_meta:
+        key: source
+        value: "${data:source}"
+output:
+  mongodb:
+    url: ${MONGO_URL}
+    database: infra
+    collection: events
