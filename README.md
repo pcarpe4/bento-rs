@@ -47,10 +47,15 @@ is an independent stream named by its file stem, polled on its own interval.
 | `file`         | Reads local files as JSON lines (or one JSON document per file) |
 | `generate`     | Emits a static JSON document per poll (testing/heartbeat) |
 | `http_client`  | Polls JSON HTTP/REST endpoints (basic auth, custom headers) |
+| `http_server`  | *streaming* — receives POSTed JSON; responds 200 only after delivery |
 | `redfish`      | BMC hardware inventory via Redfish (Dell iDRAC, HPE iLO, ...) with collection expansion |
 | `openshift_oc` | OpenShift/Kubernetes resources via the `oc`/`kubectl` CLI |
+| `stdin`        | *streaming* — one message per line until EOF (pipe filter) |
 | `subprocess`   | Runs a command per poll, one message per stdout line |
 | `vcenter`      | VMware vCenter inventory via the vSphere Automation REST API (7.0+) |
+
+Streaming inputs run continuously instead of on an `interval`, and the
+stream ends when they are exhausted (e.g. EOF on stdin).
 
 | Processors | |
 |------------|---|
@@ -88,6 +93,12 @@ is asked to shut down. Polling inputs are snapshot-oriented, so a batch
 lost to a crash is re-collected on the next interval. There is no on-disk
 buffer yet (see roadmap).
 
+Streaming inputs are ack-driven: each batch travels as a transaction that
+the engine acknowledges only after the output write succeeds (or
+negatively acknowledges on processing failure/shutdown). `http_server`
+holds its HTTP response on that ack — a client that got a 200 knows its
+data reached the output, and anything else means "retry".
+
 ## Extending
 
 A new component is one module implementing a one-method async trait plus a
@@ -117,8 +128,8 @@ engine shape (streams, config format, component registries, retried
 delivery) and the collection-oriented components above. Major upstream
 features not yet ported, roughly in intended order:
 
-- [ ] **Streaming inputs** — the engine is poll-based; long-lived consuming
-      inputs (files, sockets, brokers) need an ack-driven input trait
+- [x] **Streaming inputs** — ack-driven `StreamInput` trait landed, with
+      `stdin` and `http_server`; file tailing and broker consumers to come
 - [ ] **Bloblang** — the `mapping` language; the `filter`/`set`/`select`
       processors are a placeholder for a real expression language
 - [ ] **Streams REST API** — runtime add/remove/update of streams

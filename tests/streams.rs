@@ -412,3 +412,109 @@ output:
     let msg: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
     assert_eq!(msg["data"]["host"], "n1", "file child got the batch");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdin_input_streams_lines_until_eof() {
+    let lines = tokio::task::spawn_blocking(|| {
+        let (path, _f) = write_temp_config("input:\n  stdin: {}\noutput:\n  stdout: {}\n");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+            .args(["run", &path])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"host\":\"n1\"}\nplain\n")
+            .unwrap(); // dropping stdin closes it -> EOF ends the stream
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["data"]["host"], "n1");
+    assert_eq!(lines[1]["data"]["raw"], "plain");
+    assert_eq!(lines[0]["meta"]["input_type"], "stdin");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_server_input_acks_after_delivery() {
+    // Reserve a port, then hand it to the stream's http_server input.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (config_path, _f) = write_temp_config(&format!(
+        "input:\n  http_server:\n    address: 127.0.0.1:{port}\noutput:\n  stdout: {{}}\n"
+    ));
+    let child = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args(["run", &config_path])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let addr = format!("127.0.0.1:{port}");
+    let mut conn = None;
+    for _ in 0..100 {
+        match tokio::net::TcpStream::connect(&addr).await {
+            Ok(c) => {
+                conn = Some(c);
+                break;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
+    let mut conn = conn.expect("http_server did not start listening");
+
+    let body = r#"[{"host":"n1"},{"host":"n2"}]"#;
+    conn.write_all(
+        format!(
+            "POST /post HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    conn.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response).to_string();
+    assert!(response.starts_with("HTTP/1.1 200"), "got: {response}");
+    assert!(response.contains(r#"{"received":2}"#), "got: {response}");
+
+    let pid = child.id().to_string();
+    let lines = tokio::task::spawn_blocking(move || {
+        Command::new("kill").arg(&pid).status().unwrap(); // SIGTERM -> graceful shutdown
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_file(&config_path);
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(lines.len(), 2, "the 200 meant both messages were delivered");
+    assert_eq!(lines[0]["data"]["host"], "n1");
+    assert_eq!(lines[0]["meta"]["input_type"], "http_server");
+    assert!(lines[0]["meta"]["remote_addr"]
+        .as_str()
+        .unwrap()
+        .starts_with("127.0.0.1"));
+}

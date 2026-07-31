@@ -62,32 +62,11 @@ impl Input for HttpApiSource {
                 bail!("request for {url} failed: status {status}");
             }
 
-            for mut msg in body_to_messages(&body) {
+            for mut msg in super::body_to_messages(&body) {
                 msg.meta.insert("url".to_string(), url.clone());
                 batch.push(msg);
             }
         }
         Ok(batch)
-    }
-}
-
-/// Converts a response body into messages: a JSON array yields one message
-/// per element, a JSON object yields a single message, and anything else is
-/// wrapped as {"raw": "..."}.
-fn body_to_messages(body: &[u8]) -> Vec<Message> {
-    match serde_json::from_slice::<serde_json::Value>(body) {
-        Ok(serde_json::Value::Array(items)) => items
-            .into_iter()
-            .map(|item| match item {
-                obj @ serde_json::Value::Object(_) => Message::new(obj),
-                other => Message::new(serde_json::json!({ "value": other })),
-            })
-            .collect(),
-        Ok(obj @ serde_json::Value::Object(_)) => vec![Message::new(obj)],
-        Ok(other) => vec![Message::new(serde_json::json!({ "value": other }))],
-        Err(_) => {
-            let raw = String::from_utf8_lossy(body).trim().to_string();
-            vec![Message::new(serde_json::json!({ "raw": raw }))]
-        }
     }
 }
