@@ -6,5 +6,7 @@ pub mod discard;
 pub mod file;
 pub mod http_client;
 pub mod mongodb;
+pub mod mqtt;
+pub mod nats;
 pub mod stdout;
 pub mod switch;
