@@ -104,6 +104,7 @@ don't take `batching`; they already deliver one batch per poll.
 | `filter`   | Keep messages where a dot-path exists / equals a value |
 | `http`     | Per-message HTTP request: enrich at `result_path` or replace the payload |
 | `log`      | Log a line per message (interpolated), leaving the batch untouched |
+| `mapping`  | Execute a Bloblang program on each message (see below) |
 | `select`   | Project messages down to a set of paths |
 | `set`      | Set a field (supports `${meta:key}` interpolation) |
 | `remove`   | Remove fields |
@@ -122,6 +123,43 @@ don't take `batching`; they already deliver one batch per poll.
 
 `log` and `http` templates interpolate `${meta:key}` and `${data:path}`
 anywhere in the string.
+
+## Bloblang (`mapping`)
+
+The `mapping` processor runs a subset of upstream's
+[Bloblang](https://warpstreamlabs.github.io/bento/docs/guides/bloblang/about)
+mapping language — a real lexer/parser/evaluator, not string templating:
+
+```yaml
+pipeline:
+  processors:
+    - mapping: |
+        # drop unhealthy machines entirely
+        root = if this.status.health != "OK" { deleted() } else { this }
+        root.model = this.model.uppercase()
+        root.rack  = this.host.split("-").index(1)
+        root.secret = deleted()
+        root.checked_at = now()
+        meta model = this.model
+        let parts = this.path.split("/")
+        root.first = $parts.index(1).or("unknown")
+```
+
+Supported today: `root`/`meta`/`let` assignments; `this`, bare paths and
+`root` reads; literals including arrays and objects; arithmetic,
+comparison and boolean operators; `if / else if / else` expressions (an
+`if` with no matching branch skips the assignment); `deleted()` for
+fields, metadata and whole messages; `meta()`, `env()`, `now()`,
+`timestamp_unix()`; and methods including `uppercase`, `lowercase`,
+`trim`, `contains`, `has_prefix/suffix`, `replace_all`, `split`, `slice`,
+`parse_json`, `length`, `join`, `index`, `sum`, `keys`, `values`, `get`,
+`exists`, `merge`, `without`, `floor/ceil/round/abs`,
+`string/number/bool/type`, and `catch`/`or` for error and null fallbacks.
+If `root` is never assigned the payload passes through unchanged.
+
+Not ported yet: lambda methods (`map_each`, `filter`), regular
+expressions, and timestamp parsing/formatting. Parse errors are caught by
+`bento-rs lint` with line numbers.
 
 Every message carries `meta.stream` and `meta.input_type` plus
 input-specific metadata. `${VAR}` in configs expands from the environment.
@@ -171,8 +209,8 @@ features not yet ported, roughly in intended order:
 
 - [x] **Streaming inputs** — ack-driven `StreamInput` trait landed, with
       `stdin` and `http_server`; file tailing and broker consumers to come
-- [ ] **Bloblang** — the `mapping` language; the `filter`/`set`/`select`
-      processors are a placeholder for a real expression language
+- [x] **Bloblang** — a real subset via the `mapping` processor (see
+      above); lambdas, regexes and timestamp methods still to come
 - [x] **Streams REST API** — `--api` serves add/get/update/remove at
       `/streams[/{name}]`
 - [ ] **Buffers** — durable on-disk buffering between input and output

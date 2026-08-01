@@ -680,3 +680,56 @@ async fn streams_api_manages_streams_at_runtime() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mapping_processor_transforms_and_filters() {
+    let lines = tokio::task::spawn_blocking(|| {
+        run_stream(
+            r#"
+input:
+  generate:
+    json: {host: idrac-01, model: poweredge r750, status: {health: OK}, secret: hunter2}
+    interval: 0s
+pipeline:
+  processors:
+    - mapping: |
+        # drop unhealthy machines entirely
+        root = if this.status.health != "OK" { deleted() } else { this }
+        root.model = this.model.uppercase()
+        root.rack = this.host.split("-").index(1)
+        root.secret = deleted()
+        root.checked_at = now()
+        meta model = this.model
+output:
+  stdout: {}
+"#,
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(lines.len(), 1);
+    let msg = &lines[0];
+    assert_eq!(msg["data"]["model"], "POWEREDGE R750");
+    assert_eq!(msg["data"]["rack"], "01");
+    assert_eq!(msg["data"]["host"], "idrac-01", "root = this kept the rest");
+    assert!(msg["data"].get("secret").is_none(), "secret deleted");
+    assert!(msg["data"]["checked_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(msg["meta"]["model"], "poweredge r750");
+}
+
+#[test]
+fn lint_rejects_invalid_mapping() {
+    let (bad, _f) = write_temp_config(
+        "input:\n  generate:\n    json: {}\npipeline:\n  processors:\n    - mapping: |\n        root.x = 1 +\noutput:\n  stdout: {}\n",
+    );
+    let fail = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args(["lint", &bad])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&bad);
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("invalid mapping"), "got: {stderr}");
+    assert!(stderr.contains("line 1"), "got: {stderr}");
+}

@@ -3,6 +3,7 @@
 //! interval, with failed deliveries retried with backoff.
 
 mod api;
+mod bloblang;
 mod config;
 #[cfg(test)]
 mod config_test;

@@ -6,6 +6,7 @@ pub mod dedupe;
 pub mod filter;
 pub mod http;
 pub mod log;
+pub mod mapping;
 pub mod remove;
 pub mod select;
 pub mod set;

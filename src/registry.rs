@@ -87,6 +87,7 @@ impl Registry {
         r.register_processor("filter", crate::processors::filter::new);
         r.register_processor("http", crate::processors::http::new);
         r.register_processor("log", crate::processors::log::new);
+        r.register_processor("mapping", crate::processors::mapping::new);
         r.register_processor("select", crate::processors::select::new);
         r.register_processor("set", crate::processors::set::new);
         r.register_processor("remove", crate::processors::remove::new);
