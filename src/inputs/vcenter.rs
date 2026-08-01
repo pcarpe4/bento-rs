@@ -46,7 +46,10 @@ struct VCenterSource {
     client: reqwest::Client,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Input>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Input>> {
     let mut cfg: VCenterConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.url.is_empty() {
         bail!("config field \"url\" is required");

@@ -48,7 +48,10 @@ struct OcSource {
     timeout: std::time::Duration,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Input>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Input>> {
     let cfg: OcConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.resources.is_empty() {
         bail!("config field \"resources\" is required");

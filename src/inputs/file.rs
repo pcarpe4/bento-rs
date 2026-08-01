@@ -25,7 +25,10 @@ struct FileSource {
     cfg: FileConfig,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Input>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Input>> {
     let cfg: FileConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.paths.is_empty() {
         bail!("config field \"paths\" is required");

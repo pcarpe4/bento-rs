@@ -65,13 +65,21 @@ pub struct PipelineConf {
     pub processors: Vec<PluginConf>,
 }
 
-/// One stream: input -> pipeline.processors -> output.
+/// One stream: input -> pipeline.processors -> output, with an optional
+/// durable buffer between input and pipeline, plus labelled shared
+/// resources (parsed by `resources::Resources::build`).
 #[derive(Debug, Deserialize)]
 pub struct StreamConf {
     pub input: PluginConf,
     #[serde(default)]
+    pub buffer: Option<PluginConf>,
+    #[serde(default)]
     pub pipeline: PipelineConf,
     pub output: PluginConf,
+    #[serde(default)]
+    pub cache_resources: Vec<serde_yaml::Value>,
+    #[serde(default)]
+    pub rate_limit_resources: Vec<serde_yaml::Value>,
 }
 
 /// Substitutes `${VAR}` references with environment variable values. Unset
@@ -131,6 +139,47 @@ pub fn interval_from(cfg: &serde_yaml::Value) -> Result<Duration> {
     }
 }
 
+/// Batch shaping for streaming inputs: flush the buffered messages once
+/// `count` have accumulated or `period` has elapsed since the first one,
+/// whichever comes first.
+#[derive(Debug, Clone)]
+pub struct Batching {
+    pub count: usize,
+    pub period: Option<Duration>,
+}
+
+/// Reads the optional `batching` block shared by all streaming inputs.
+pub fn batching_from(cfg: &serde_yaml::Value) -> Result<Option<Batching>> {
+    let Some(raw) = cfg.get("batching") else {
+        return Ok(None);
+    };
+    #[derive(Deserialize)]
+    struct RawBatching {
+        #[serde(default)]
+        count: usize,
+        #[serde(default)]
+        period: Option<String>,
+    }
+    let raw: RawBatching =
+        serde_yaml::from_value(raw.clone()).context("invalid batching config")?;
+    let period = raw
+        .period
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+        .context("invalid batching period")?;
+    if period.is_some_and(|p| p.is_zero()) {
+        bail!("batching period must be greater than zero");
+    }
+    if raw.count == 0 && period.is_none() {
+        bail!("batching requires \"count\" and/or \"period\"");
+    }
+    Ok(Some(Batching {
+        count: raw.count,
+        period,
+    }))
+}
+
 /// Parses a stream config (after env expansion).
 pub fn parse_stream(raw: &str) -> Result<StreamConf> {
     serde_yaml::from_str(&expand_env(raw)).context("failed to parse stream config")
@@ -143,10 +192,9 @@ pub fn load_stream(path: &std::path::Path) -> Result<StreamConf> {
     parse_stream(&raw)
 }
 
-/// Loads every `*.yaml`/`*.yml` in a directory as an independent stream,
-/// named by file stem.
-pub fn load_streams_dir(dir: &std::path::Path) -> Result<Vec<(String, StreamConf)>> {
-    let mut streams = Vec::new();
+/// Lists every `*.yaml`/`*.yml` in a directory, named by file stem and
+/// sorted by path.
+pub fn stream_files(dir: &std::path::Path) -> Result<Vec<(String, std::path::PathBuf)>> {
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("failed to read streams directory {}", dir.display()))?;
     let mut paths: Vec<_> = entries
@@ -160,18 +208,29 @@ pub fn load_streams_dir(dir: &std::path::Path) -> Result<Vec<(String, StreamConf
         })
         .collect();
     paths.sort();
+    if paths.is_empty() {
+        bail!("no *.yaml stream configs found in {}", dir.display());
+    }
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("stream")
+                .to_string();
+            (name, path)
+        })
+        .collect())
+}
 
-    for path in paths {
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("stream")
-            .to_string();
+/// Loads every `*.yaml`/`*.yml` in a directory as an independent stream,
+/// named by file stem.
+pub fn load_streams_dir(dir: &std::path::Path) -> Result<Vec<(String, StreamConf)>> {
+    let mut streams = Vec::new();
+    for (name, path) in stream_files(dir)? {
         let conf = load_stream(&path).with_context(|| format!("stream {}", path.display()))?;
         streams.push((name, conf));
-    }
-    if streams.is_empty() {
-        bail!("no *.yaml stream configs found in {}", dir.display());
     }
     Ok(streams)
 }

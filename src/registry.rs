@@ -4,6 +4,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::message::Message;
+use crate::resources::Resources;
 
 /// An input polls a system and produces batches of messages.
 #[async_trait]
@@ -49,10 +50,10 @@ pub trait Output: Send + Sync {
     }
 }
 
-pub type InputFactory = fn(&serde_yaml::Value) -> Result<Box<dyn Input>>;
-pub type StreamInputFactory = fn(&serde_yaml::Value) -> Result<Box<dyn StreamInput>>;
-pub type ProcessorFactory = fn(&serde_yaml::Value) -> Result<Box<dyn Processor>>;
-pub type OutputFactory = fn(&serde_yaml::Value) -> Result<Box<dyn Output>>;
+pub type InputFactory = fn(&serde_yaml::Value, &Resources) -> Result<Box<dyn Input>>;
+pub type StreamInputFactory = fn(&serde_yaml::Value, &Resources) -> Result<Box<dyn StreamInput>>;
+pub type ProcessorFactory = fn(&serde_yaml::Value, &Resources) -> Result<Box<dyn Processor>>;
+pub type OutputFactory = fn(&serde_yaml::Value, &Resources) -> Result<Box<dyn Output>>;
 
 /// The registry of known component types. Adding a new component is one
 /// module implementing the trait plus one line in `builtin()`.
@@ -83,10 +84,12 @@ impl Registry {
         r.register_input("subprocess", crate::inputs::subprocess::new);
         r.register_input("vcenter", crate::inputs::vcenter::new);
 
+        r.register_processor("cache", crate::processors::cache::new);
         r.register_processor("dedupe", crate::processors::dedupe::new);
         r.register_processor("filter", crate::processors::filter::new);
         r.register_processor("http", crate::processors::http::new);
         r.register_processor("log", crate::processors::log::new);
+        r.register_processor("mapping", crate::processors::mapping::new);
         r.register_processor("select", crate::processors::select::new);
         r.register_processor("set", crate::processors::set::new);
         r.register_processor("remove", crate::processors::remove::new);
@@ -98,6 +101,7 @@ impl Registry {
         r.register_output("discard", crate::outputs::discard::new);
         r.register_output("file", crate::outputs::file::new);
         r.register_output("stdout", crate::outputs::stdout::new);
+        r.register_output("switch", crate::outputs::switch::new);
         r.register_output("http_client", crate::outputs::http_client::new);
         r.register_output("mongodb", crate::outputs::mongodb::new);
         r
@@ -127,9 +131,14 @@ impl Registry {
         }
     }
 
-    pub fn new_input(&self, name: &str, cfg: &serde_yaml::Value) -> Result<Box<dyn Input>> {
+    pub fn new_input(
+        &self,
+        name: &str,
+        cfg: &serde_yaml::Value,
+        resources: &Resources,
+    ) -> Result<Box<dyn Input>> {
         match self.inputs.get(name) {
-            Some(f) => f(cfg),
+            Some(f) => f(cfg, resources),
             None => anyhow::bail!(
                 "unknown input {:?}, available: {:?}",
                 name,
@@ -146,9 +155,10 @@ impl Registry {
         &self,
         name: &str,
         cfg: &serde_yaml::Value,
+        resources: &Resources,
     ) -> Result<Box<dyn StreamInput>> {
         match self.stream_inputs.get(name) {
-            Some(f) => f(cfg),
+            Some(f) => f(cfg, resources),
             None => anyhow::bail!(
                 "unknown streaming input {:?}, available: {:?}",
                 name,
@@ -157,9 +167,14 @@ impl Registry {
         }
     }
 
-    pub fn new_processor(&self, name: &str, cfg: &serde_yaml::Value) -> Result<Box<dyn Processor>> {
+    pub fn new_processor(
+        &self,
+        name: &str,
+        cfg: &serde_yaml::Value,
+        resources: &Resources,
+    ) -> Result<Box<dyn Processor>> {
         match self.processors.get(name) {
-            Some(f) => f(cfg),
+            Some(f) => f(cfg, resources),
             None => anyhow::bail!(
                 "unknown processor {:?}, available: {:?}",
                 name,
@@ -168,9 +183,14 @@ impl Registry {
         }
     }
 
-    pub fn new_output(&self, name: &str, cfg: &serde_yaml::Value) -> Result<Box<dyn Output>> {
+    pub fn new_output(
+        &self,
+        name: &str,
+        cfg: &serde_yaml::Value,
+        resources: &Resources,
+    ) -> Result<Box<dyn Output>> {
         match self.outputs.get(name) {
-            Some(f) => f(cfg),
+            Some(f) => f(cfg, resources),
             None => anyhow::bail!(
                 "unknown output {:?}, available: {:?}",
                 name,

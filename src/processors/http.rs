@@ -32,15 +32,22 @@ struct HttpConfig {
     insecure_skip_verify: bool,
     #[serde(default = "crate::inputs::default_timeout")]
     timeout: String,
+    /// Optional rate limit resource label applied per request.
+    #[serde(default)]
+    rate_limit: String,
 }
 
 struct HttpProcessor {
     cfg: HttpConfig,
     method: reqwest::Method,
     client: reqwest::Client,
+    rate_limit: Option<std::sync::Arc<crate::resources::LocalRateLimit>>,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Processor>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    resources: &crate::resources::Resources,
+) -> Result<Box<dyn Processor>> {
     let cfg: HttpConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.url.is_empty() {
         bail!("config field \"url\" is required");
@@ -55,10 +62,12 @@ pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Processor>> {
     };
     let client =
         crate::inputs::build_http_client(parse_duration(&cfg.timeout)?, cfg.insecure_skip_verify)?;
+    let rate_limit = resources.optional_rate_limit(&cfg.rate_limit)?;
     Ok(Box::new(HttpProcessor {
         cfg,
         method,
         client,
+        rate_limit,
     }))
 }
 
@@ -67,6 +76,9 @@ impl Processor for HttpProcessor {
     async fn process(&self, batch: Vec<Message>) -> Result<Vec<Message>> {
         let mut out = Vec::with_capacity(batch.len());
         for mut msg in batch {
+            if let Some(limit) = &self.rate_limit {
+                limit.acquire().await;
+            }
             let url = super::interpolate(&self.cfg.url, &msg);
             let mut req = self
                 .client

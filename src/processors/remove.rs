@@ -15,7 +15,10 @@ struct RemoveProcessor {
     cfg: RemoveConfig,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Processor>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Processor>> {
     let cfg: RemoveConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.paths.is_empty() {
         bail!("config field \"paths\" is required");

@@ -8,7 +8,10 @@ use crate::registry::Output;
 /// effects (e.g. a `log` or `http` processor).
 struct DiscardDestination;
 
-pub fn new(_raw: &serde_yaml::Value) -> Result<Box<dyn Output>> {
+pub fn new(
+    _raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Output>> {
     Ok(Box::new(DiscardDestination))
 }
 

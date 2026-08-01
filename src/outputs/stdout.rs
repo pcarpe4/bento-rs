@@ -8,7 +8,10 @@ use crate::registry::Output;
 /// Writes each message as a JSON line to standard output.
 struct StdoutDestination;
 
-pub fn new(_raw: &serde_yaml::Value) -> Result<Box<dyn Output>> {
+pub fn new(
+    _raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Output>> {
     Ok(Box::new(StdoutDestination))
 }
 

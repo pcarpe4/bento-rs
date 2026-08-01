@@ -518,3 +518,360 @@ async fn http_server_input_acks_after_delivery() {
         .unwrap()
         .starts_with("127.0.0.1"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_endpoint_reports_counters() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (config_path, _f) = write_temp_config(
+        "input:\n  generate:\n    json: {a: 1}\n    interval: 10s\noutput:\n  stdout: {}\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args([
+            "run",
+            &config_path,
+            "--metrics",
+            &format!("127.0.0.1:{port}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    async fn get(addr: &str, path: &str) -> Option<String> {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.ok()?;
+        conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n").as_bytes())
+            .await
+            .ok()?;
+        let mut response = Vec::new();
+        conn.read_to_end(&mut response).await.ok()?;
+        Some(String::from_utf8_lossy(&response).to_string())
+    }
+
+    let addr = format!("127.0.0.1:{port}");
+    let mut scraped = None;
+    for _ in 0..100 {
+        // The first generate poll runs immediately; wait until its
+        // delivery shows up in the scrape.
+        if let Some(body) = get(&addr, "/metrics").await {
+            if body.contains("bento_output_sent{stream=\"") && body.contains("\"} 1") {
+                scraped = Some(body);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let ping = get(&addr, "/ping").await;
+
+    child.kill().unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&config_path);
+
+    let scraped = scraped.expect("metrics never reported a delivered batch");
+    assert!(scraped.starts_with("HTTP/1.1 200"), "got: {scraped}");
+    assert!(scraped.contains("# TYPE bento_input_received counter"));
+    assert!(scraped.contains("bento_output_batches{stream=\""));
+    assert!(ping.unwrap().contains("pong"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_api_manages_streams_at_runtime() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir = std::env::temp_dir().join(format!("bento-rs-test-api-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let idle_stream =
+        "input:\n  generate:\n    json: {a: 1}\n    interval: 10s\noutput:\n  discard: {}\n";
+    std::fs::write(dir.join("initial.yaml"), idle_stream).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args([
+            "streams",
+            dir.to_str().unwrap(),
+            "--api",
+            &format!("127.0.0.1:{port}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    async fn request(addr: &str, method: &str, path: &str, body: &str) -> Option<String> {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.ok()?;
+        conn.write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .ok()?;
+        let mut response = Vec::new();
+        conn.read_to_end(&mut response).await.ok()?;
+        Some(String::from_utf8_lossy(&response).to_string())
+    }
+
+    let addr = format!("127.0.0.1:{port}");
+    let mut up = false;
+    for _ in 0..100 {
+        if request(&addr, "GET", "/ping", "")
+            .await
+            .is_some_and(|r| r.contains("pong"))
+        {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(up, "streams API never started");
+
+    let list = request(&addr, "GET", "/streams", "").await.unwrap();
+    assert!(list.contains("\"initial\""), "got: {list}");
+    assert!(list.contains("\"active\":true"), "got: {list}");
+
+    let created = request(&addr, "POST", "/streams/added", idle_stream)
+        .await
+        .unwrap();
+    assert!(created.starts_with("HTTP/1.1 200"), "got: {created}");
+
+    let dup = request(&addr, "POST", "/streams/added", idle_stream)
+        .await
+        .unwrap();
+    assert!(dup.starts_with("HTTP/1.1 400"), "got: {dup}");
+
+    let bad = request(
+        &addr,
+        "POST",
+        "/streams/broken",
+        "input:\n  kafka: {}\noutput:\n  stdout: {}\n",
+    )
+    .await
+    .unwrap();
+    assert!(bad.starts_with("HTTP/1.1 400"), "got: {bad}");
+    assert!(bad.contains("unknown input"), "got: {bad}");
+
+    let fetched = request(&addr, "GET", "/streams/added", "").await.unwrap();
+    assert!(
+        fetched.contains("\"input_type\":\"generate\""),
+        "got: {fetched}"
+    );
+    assert!(fetched.contains("\"config\":"), "got: {fetched}");
+
+    let updated = request(&addr, "PUT", "/streams/added", idle_stream)
+        .await
+        .unwrap();
+    assert!(updated.starts_with("HTTP/1.1 200"), "got: {updated}");
+
+    let deleted = request(&addr, "DELETE", "/streams/added", "")
+        .await
+        .unwrap();
+    assert!(deleted.starts_with("HTTP/1.1 200"), "got: {deleted}");
+    let gone = request(&addr, "GET", "/streams/added", "").await.unwrap();
+    assert!(gone.starts_with("HTTP/1.1 404"), "got: {gone}");
+
+    child.kill().unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mapping_processor_transforms_and_filters() {
+    let lines = tokio::task::spawn_blocking(|| {
+        run_stream(
+            r#"
+input:
+  generate:
+    json: {host: idrac-01, model: poweredge r750, status: {health: OK}, secret: hunter2}
+    interval: 0s
+pipeline:
+  processors:
+    - mapping: |
+        # drop unhealthy machines entirely
+        root = if this.status.health != "OK" { deleted() } else { this }
+        root.model = this.model.uppercase()
+        root.rack = this.host.split("-").index(1)
+        root.secret = deleted()
+        root.checked_at = now()
+        meta model = this.model
+output:
+  stdout: {}
+"#,
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(lines.len(), 1);
+    let msg = &lines[0];
+    assert_eq!(msg["data"]["model"], "POWEREDGE R750");
+    assert_eq!(msg["data"]["rack"], "01");
+    assert_eq!(msg["data"]["host"], "idrac-01", "root = this kept the rest");
+    assert!(msg["data"].get("secret").is_none(), "secret deleted");
+    assert!(msg["data"]["checked_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(msg["meta"]["model"], "poweredge r750");
+}
+
+#[test]
+fn lint_rejects_invalid_mapping() {
+    let (bad, _f) = write_temp_config(
+        "input:\n  generate:\n    json: {}\npipeline:\n  processors:\n    - mapping: |\n        root.x = 1 +\noutput:\n  stdout: {}\n",
+    );
+    let fail = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args(["lint", &bad])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&bad);
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("invalid mapping"), "got: {stderr}");
+    assert!(stderr.contains("line 1"), "got: {stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switch_output_routes_by_bloblang_check() {
+    let vm_path = std::env::temp_dir()
+        .join(format!("bento-rs-test-vms-{}.jsonl", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let data_path = std::env::temp_dir()
+        .join(format!("bento-rs-test-mixed-{}.jsonl", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let _ = std::fs::remove_file(&vm_path);
+    std::fs::write(
+        &data_path,
+        "{\"kind\":\"vm\",\"name\":\"a\"}\n{\"kind\":\"host\",\"name\":\"b\"}\n",
+    )
+    .unwrap();
+
+    let config = format!(
+        r#"
+input:
+  file:
+    paths: [{data_path}]
+    interval: 0s
+output:
+  switch:
+    cases:
+      - check: 'this.kind == "vm"'
+        output:
+          file:
+            path: {vm_path}
+      - output:
+          stdout: {{}}
+"#
+    );
+    let lines = tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_file(&data_path);
+
+    assert_eq!(lines.len(), 1, "catch-all got only the non-vm message");
+    assert_eq!(lines[0]["data"]["kind"], "host");
+
+    let vms = std::fs::read_to_string(&vm_path).unwrap();
+    let _ = std::fs::remove_file(&vm_path);
+    let vm: serde_json::Value = serde_json::from_str(vms.lines().next().unwrap()).unwrap();
+    assert_eq!(vm["data"]["kind"], "vm");
+    assert_eq!(vms.lines().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_stream_delivers_and_persists_offset() {
+    let dir = std::env::temp_dir()
+        .join(format!("bento-rs-test-buffer-{}", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let config = format!(
+        r#"
+input:
+  generate:
+    json: {{a: 1}}
+    count: 3
+    interval: 0s
+buffer:
+  file:
+    directory: {dir}
+output:
+  stdout: {{}}
+"#
+    );
+    let lines = tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["data"]["a"], 1);
+    assert_eq!(lines[0]["meta"]["input_type"], "generate");
+    let offset = std::fs::read_to_string(format!("{dir}/offset.json")).unwrap();
+    assert!(offset.contains("\"segment\""), "got: {offset}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_add_drops_duplicates_with_named_resource() {
+    let data_path = std::env::temp_dir()
+        .join(format!(
+            "bento-rs-test-cachedata-{}.jsonl",
+            std::process::id()
+        ))
+        .to_string_lossy()
+        .to_string();
+    std::fs::write(
+        &data_path,
+        "{\"serial\":\"SN-1\"}\n{\"serial\":\"SN-2\"}\n{\"serial\":\"SN-1\"}\n",
+    )
+    .unwrap();
+    let config = format!(
+        r#"
+cache_resources:
+  - label: seen
+    memory:
+      default_ttl: 5m
+input:
+  file:
+    paths: [{data_path}]
+    interval: 0s
+pipeline:
+  processors:
+    - cache:
+        resource: seen
+        operator: add
+        key: "${{data:serial}}"
+output:
+  stdout: {{}}
+"#
+    );
+    let lines = tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_file(&data_path);
+
+    assert_eq!(lines.len(), 2, "duplicate SN-1 dropped by cache add");
+    assert_eq!(lines[0]["data"]["serial"], "SN-1");
+    assert_eq!(lines[1]["data"]["serial"], "SN-2");
+}
+
+#[test]
+fn lint_rejects_unknown_resource_label() {
+    let (bad, _f) = write_temp_config(
+        "input:\n  generate:\n    json: {}\npipeline:\n  processors:\n    - cache:\n        resource: nope\n        operator: get\n        key: k\noutput:\n  stdout: {}\n",
+    );
+    let fail = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args(["lint", &bad])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&bad);
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("unknown cache resource"), "got: {stderr}");
+}

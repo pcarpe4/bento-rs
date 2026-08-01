@@ -13,7 +13,10 @@ struct StdinSource {
     lines: Lines<BufReader<Stdin>>,
 }
 
-pub fn new(_raw: &serde_yaml::Value) -> Result<Box<dyn StreamInput>> {
+pub fn new(
+    _raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn StreamInput>> {
     Ok(Box::new(StdinSource {
         lines: BufReader::new(tokio::io::stdin()).lines(),
     }))

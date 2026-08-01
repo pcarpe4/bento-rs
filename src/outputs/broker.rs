@@ -25,7 +25,10 @@ struct BrokerDestination {
     children: Vec<(String, Box<dyn Output>)>,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Output>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    resources: &crate::resources::Resources,
+) -> Result<Box<dyn Output>> {
     let cfg: BrokerConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.pattern != "fan_out" {
         bail!(
@@ -41,7 +44,7 @@ pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Output>> {
     let mut children = Vec::new();
     for (i, child) in cfg.outputs.iter().enumerate() {
         let output = registry
-            .new_output(&child.type_name, &child.config)
+            .new_output(&child.type_name, &child.config, resources)
             .with_context(|| format!("broker output {i}"))?;
         children.push((child.type_name.clone(), output));
     }

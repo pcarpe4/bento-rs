@@ -28,7 +28,10 @@ struct SubprocessSource {
     timeout: std::time::Duration,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Input>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Input>> {
     let cfg: SubprocessConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.name.is_empty() {
         bail!("config field \"name\" is required");
