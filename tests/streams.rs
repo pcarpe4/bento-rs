@@ -733,3 +733,52 @@ fn lint_rejects_invalid_mapping() {
     assert!(stderr.contains("invalid mapping"), "got: {stderr}");
     assert!(stderr.contains("line 1"), "got: {stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switch_output_routes_by_bloblang_check() {
+    let vm_path = std::env::temp_dir()
+        .join(format!("bento-rs-test-vms-{}.jsonl", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let data_path = std::env::temp_dir()
+        .join(format!("bento-rs-test-mixed-{}.jsonl", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let _ = std::fs::remove_file(&vm_path);
+    std::fs::write(
+        &data_path,
+        "{\"kind\":\"vm\",\"name\":\"a\"}\n{\"kind\":\"host\",\"name\":\"b\"}\n",
+    )
+    .unwrap();
+
+    let config = format!(
+        r#"
+input:
+  file:
+    paths: [{data_path}]
+    interval: 0s
+output:
+  switch:
+    cases:
+      - check: 'this.kind == "vm"'
+        output:
+          file:
+            path: {vm_path}
+      - output:
+          stdout: {{}}
+"#
+    );
+    let lines = tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_file(&data_path);
+
+    assert_eq!(lines.len(), 1, "catch-all got only the non-vm message");
+    assert_eq!(lines[0]["data"]["kind"], "host");
+
+    let vms = std::fs::read_to_string(&vm_path).unwrap();
+    let _ = std::fs::remove_file(&vm_path);
+    let vm: serde_json::Value = serde_json::from_str(vms.lines().next().unwrap()).unwrap();
+    assert_eq!(vm["data"]["kind"], "vm");
+    assert_eq!(vms.lines().count(), 1);
+}

@@ -40,6 +40,41 @@ pub struct Mapping {
     stmts: Vec<Stmt>,
 }
 
+/// A single parsed Bloblang expression, evaluated against a message —
+/// used for conditions like the switch output's `check`.
+pub struct Expression {
+    expr: parser::Expr,
+}
+
+impl Expression {
+    pub fn parse(src: &str) -> Result<Self> {
+        Ok(Self {
+            expr: parser::parse_expression(src)?,
+        })
+    }
+
+    /// Evaluates the expression against a message; it must yield a bool.
+    pub fn eval_bool(&self, msg: &Message) -> Result<bool> {
+        let result = eval(
+            &self.expr,
+            &Ctx {
+                this: &msg.data,
+                root: &Value::Null,
+                meta: &msg.meta,
+                vars: &BTreeMap::new(),
+            },
+        )?;
+        match result {
+            Val::Json(Value::Bool(b)) => Ok(b),
+            Val::Json(other) => anyhow::bail!(
+                "check must evaluate to a bool, got {}",
+                eval::type_name(&other)
+            ),
+            _ => anyhow::bail!("check must evaluate to a bool"),
+        }
+    }
+}
+
 impl Mapping {
     pub fn parse(src: &str) -> Result<Self> {
         Ok(Self {

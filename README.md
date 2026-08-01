@@ -118,8 +118,23 @@ don't take `batching`; they already deliver one batch per poll.
 | `discard`     | Drop everything (side-effect-only pipelines) |
 | `file`        | Append JSON lines to a file |
 | `stdout`      | JSON lines |
+| `switch`      | Route each message to the first case whose Bloblang `check` matches |
 | `http_client` | POST batches as JSON |
 | `mongodb`     | Insert documents (metadata under `_meta`) |
+
+```yaml
+output:
+  switch:
+    cases:
+      - check: 'this.kind == "vm"'
+        output:
+          mongodb: {url: "${MONGO_URL}", database: infra, collection: vms}
+      - output:            # no check = catch-all
+          file: {path: other.jsonl}
+```
+
+Messages matching no `switch` case are dropped; a failed child write
+retries the whole batch (at-least-once per child, as with `broker`).
 
 `log` and `http` templates interpolate `${meta:key}` and `${data:path}`
 anywhere in the string.
@@ -149,17 +164,20 @@ Supported today: `root`/`meta`/`let` assignments; `this`, bare paths and
 `root` reads; literals including arrays and objects; arithmetic,
 comparison and boolean operators; `if / else if / else` expressions (an
 `if` with no matching branch skips the assignment); `deleted()` for
-fields, metadata and whole messages; `meta()`, `env()`, `now()`,
-`timestamp_unix()`; and methods including `uppercase`, `lowercase`,
-`trim`, `contains`, `has_prefix/suffix`, `replace_all`, `split`, `slice`,
-`parse_json`, `length`, `join`, `index`, `sum`, `keys`, `values`, `get`,
-`exists`, `merge`, `without`, `floor/ceil/round/abs`,
-`string/number/bool/type`, and `catch`/`or` for error and null fallbacks.
-If `root` is never assigned the payload passes through unchanged.
+fields, metadata, whole messages and `map_each` elements; lambda methods
+`map_each`, `filter`, `any`, `all` (`this.tags.map_each(t ->
+t.uppercase())` — parameters shadow outer `let`s); `meta()`, `env()`,
+`now()`, `timestamp_unix()`; and methods including `uppercase`,
+`lowercase`, `trim`, `contains`, `has_prefix/suffix`, `replace_all`,
+`split`, `slice`, `parse_json`, `length`, `join`, `index`, `sum`,
+`sort`, `unique`, `flatten`, `keys`, `values`, `get`, `exists`, `merge`,
+`without`, `floor/ceil/round/abs`, `string/number/bool/type`, and
+`catch`/`or` for error and null fallbacks. If `root` is never assigned
+the payload passes through unchanged. Single Bloblang expressions also
+power the `switch` output's `check` fields.
 
-Not ported yet: lambda methods (`map_each`, `filter`), regular
-expressions, and timestamp parsing/formatting. Parse errors are caught by
-`bento-rs lint` with line numbers.
+Not ported yet: regular expressions and timestamp parsing/formatting.
+Parse errors are caught by `bento-rs lint` with line numbers.
 
 Every message carries `meta.stream` and `meta.input_type` plus
 input-specific metadata. `${VAR}` in configs expands from the environment.
@@ -210,7 +228,8 @@ features not yet ported, roughly in intended order:
 - [x] **Streaming inputs** — ack-driven `StreamInput` trait landed, with
       `stdin` and `http_server`; file tailing and broker consumers to come
 - [x] **Bloblang** — a real subset via the `mapping` processor (see
-      above); lambdas, regexes and timestamp methods still to come
+      above), including lambdas; regexes and timestamp methods still to
+      come
 - [x] **Streams REST API** — `--api` serves add/get/update/remove at
       `/streams[/{name}]`
 - [ ] **Buffers** — durable on-disk buffering between input and output
@@ -219,8 +238,8 @@ features not yet ported, roughly in intended order:
 - [x] **Metrics** — Prometheus `/metrics` + `/ping` via `--metrics`
 - [ ] **Broker connectors** — Kafka, NATS, AMQP, MQTT inputs/outputs
 - [ ] **Caches & rate limits** — shared named resources
-- [x] **Output broker** — `broker` fan-out landed; conditional `switch`
-      routing still to do
+- [x] **Output broker** — `broker` fan-out and Bloblang-checked `switch`
+      routing
 
 Contributions to any box above are welcome — the component registry means
 most of them land as self-contained modules.

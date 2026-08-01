@@ -55,6 +55,11 @@ pub(crate) enum Expr {
     },
     Array(Vec<Expr>),
     Object(Vec<(String, Expr)>),
+    /// `x -> expr` — only valid as a method argument (map_each, filter, ...).
+    Lambda {
+        param: String,
+        body: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -76,13 +81,40 @@ pub(crate) struct Stmt {
 
 pub(crate) fn parse(src: &str) -> Result<Vec<Stmt>> {
     let tokens = lex(src)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        lambda_params: Vec::new(),
+    };
     parser.statements()
+}
+
+/// Parses a single standalone expression (e.g. a switch-output check).
+pub(crate) fn parse_expression(src: &str) -> Result<Expr> {
+    let tokens = lex(src)?;
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        lambda_params: Vec::new(),
+    };
+    parser.skip_newlines();
+    let expr = parser.expression()?;
+    parser.skip_newlines();
+    if let Some(extra) = parser.peek() {
+        bail!(
+            "line {}: unexpected {extra:?} after the expression",
+            parser.line()
+        );
+    }
+    Ok(expr)
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Lambda parameters currently in scope, so a bare `t` inside
+    /// `map_each(t -> ...)` resolves to the parameter rather than `this.t`.
+    lambda_params: Vec<String>,
 }
 
 impl Parser {
@@ -281,12 +313,30 @@ impl Parser {
             return Ok(args);
         }
         loop {
-            args.push(self.expression()?);
+            args.push(self.argument()?);
             if self.eat(&Tok::RParen) {
                 return Ok(args);
             }
             self.expect(&Tok::Comma, ", or ) in argument list")?;
         }
+    }
+
+    /// A method argument: a lambda (`x -> expr`) or a plain expression.
+    fn argument(&mut self) -> Result<Expr> {
+        if let (Some(Tok::Ident(param)), Some(Tok::Arrow)) =
+            (self.peek(), self.tokens.get(self.pos + 1).map(|t| &t.tok))
+        {
+            let param = param.clone();
+            self.pos += 2;
+            self.lambda_params.push(param.clone());
+            let body = self.expression();
+            self.lambda_params.pop();
+            return Ok(Expr::Lambda {
+                param,
+                body: Box::new(body?),
+            });
+        }
+        self.expression()
     }
 
     fn primary(&mut self) -> Result<Expr> {
@@ -350,6 +400,8 @@ impl Parser {
                 _ if self.peek() == Some(&Tok::LParen) => {
                     bail!("line {line}: unknown function {word:?}")
                 }
+                // A lambda parameter in scope wins over a bare path.
+                _ if self.lambda_params.contains(&word) => Ok(Expr::Var(word)),
                 // A bare identifier is a path rooted at `this`.
                 _ => Ok(Expr::Field(Box::new(Expr::This), word)),
             },

@@ -94,6 +94,9 @@ pub(crate) fn eval(expr: &Expr, ctx: &Ctx) -> Result<Val> {
             }
             Val::Json(Value::Object(out))
         }
+        Expr::Lambda { .. } => {
+            bail!("a lambda is only valid as a method argument (e.g. map_each(x -> ...))")
+        }
     })
 }
 
@@ -272,6 +275,9 @@ fn method(recv: &Expr, name: &str, args: &[Expr], ctx: &Ctx) -> Result<Val> {
             Ok(v) => Ok(Val::Json(v)),
         };
     }
+    if matches!(name, "map_each" | "filter" | "any" | "all") {
+        return lambda_method(recv, name, args, ctx);
+    }
 
     let recv = value(recv, ctx)?;
     let mut params = Vec::with_capacity(args.len());
@@ -399,6 +405,41 @@ fn method(recv: &Expr, name: &str, args: &[Expr], ctx: &Ctx) -> Result<Val> {
             }
         }
 
+        ("sort", Value::Array(items)) => {
+            let mut sorted = items.clone();
+            let mut failed = Ok(());
+            sorted.sort_by(|a, b| match compare(a, b) {
+                Ok(ordering) => ordering,
+                Err(err) => {
+                    if failed.is_ok() {
+                        failed = Err(err);
+                    }
+                    std::cmp::Ordering::Equal
+                }
+            });
+            failed.context("sort")?;
+            Value::Array(sorted)
+        }
+        ("unique", Value::Array(items)) => {
+            let mut seen = Vec::new();
+            for item in items {
+                if !seen.iter().any(|prior| loose_eq(prior, item)) {
+                    seen.push(item.clone());
+                }
+            }
+            Value::Array(seen)
+        }
+        ("flatten", Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    Value::Array(inner) => out.extend(inner.iter().cloned()),
+                    other => out.push(other.clone()),
+                }
+            }
+            Value::Array(out)
+        }
+
         ("keys", Value::Object(map)) => {
             Value::Array(map.keys().map(|k| Value::String(k.clone())).collect())
         }
@@ -436,6 +477,66 @@ fn method(recv: &Expr, name: &str, args: &[Expr], ctx: &Ctx) -> Result<Val> {
         _ => bail!("no method {name:?} on a {} value", type_name(&recv)),
     };
     Ok(Val::Json(result))
+}
+
+/// Runs a lambda-taking array method: the lambda parameter becomes a
+/// variable visible in the body, shadowing any outer `let` of that name.
+fn lambda_method(recv: &Expr, name: &str, args: &[Expr], ctx: &Ctx) -> Result<Val> {
+    arity(name, args, 1)?;
+    let Expr::Lambda { param, body } = &args[0] else {
+        bail!("{name} takes a lambda, e.g. {name}(x -> ...)");
+    };
+    let recv = value(recv, ctx)?;
+    let Value::Array(items) = recv else {
+        bail!("{name} requires an array, got {}", type_name(&recv));
+    };
+
+    let mut vars = ctx.vars.clone();
+    let mut mapped = Vec::with_capacity(items.len());
+    for item in items {
+        vars.insert(param.clone(), item.clone());
+        let sub = Ctx {
+            this: ctx.this,
+            root: ctx.root,
+            meta: ctx.meta,
+            vars: &vars,
+        };
+        match name {
+            "map_each" => match eval(body, &sub)? {
+                Val::Json(v) => mapped.push(v),
+                Val::Deleted | Val::Nothing => {} // deleted()/no-branch drops the element
+            },
+            _ => match value(body, &sub)? {
+                Value::Bool(keep) => match name {
+                    "filter" => {
+                        if keep {
+                            mapped.push(item);
+                        }
+                    }
+                    "any" => {
+                        if keep {
+                            return Ok(Val::Json(Value::Bool(true)));
+                        }
+                    }
+                    "all" => {
+                        if !keep {
+                            return Ok(Val::Json(Value::Bool(false)));
+                        }
+                    }
+                    _ => unreachable!(),
+                },
+                other => bail!(
+                    "{name} lambda must return a bool, got {}",
+                    type_name(&other)
+                ),
+            },
+        }
+    }
+    Ok(Val::Json(match name {
+        "map_each" | "filter" => Value::Array(mapped),
+        "any" => Value::Bool(false),
+        _ => Value::Bool(true), // "all"
+    }))
 }
 
 fn slice_bounds(name: &str, params: &[Value], len: usize) -> Result<(usize, usize)> {

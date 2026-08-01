@@ -35,6 +35,7 @@ pub(crate) enum Tok {
     Not,
     And,
     Or,
+    Arrow,
     Newline,
 }
 
@@ -174,7 +175,13 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>> {
                         Tok::RBracket
                     }
                     '+' => Tok::Plus,
-                    '-' => Tok::Minus,
+                    '-' => match chars.peek() {
+                        Some('>') => {
+                            chars.next();
+                            Tok::Arrow
+                        }
+                        _ => Tok::Minus,
+                    },
                     '*' => Tok::Star,
                     '/' => Tok::Slash,
                     '%' => Tok::Percent,

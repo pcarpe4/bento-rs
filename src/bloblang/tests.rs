@@ -373,3 +373,109 @@ root.var = env("BLOBLANG_TEST_VAR")
     assert!(out.data["unix"].as_i64().unwrap() > 1_700_000_000);
     assert_eq!(out.data["var"], "from-env");
 }
+
+#[test]
+fn lambda_methods() {
+    let out = map(
+        r#"
+root.upper = this.tags.map_each(t -> t.uppercase())
+root.long = this.tags.filter(t -> t.length() > 2)
+root.any_short = this.tags.any(t -> t.length() == 1)
+root.all_strings = this.tags.all(t -> t.type() == "string")
+root.doubled = this.nums.map_each(n -> n * 2)
+root.pruned = this.nums.map_each(n -> if n == 2 { deleted() } else { n })
+"#,
+        json!({"tags": ["a", "bb", "ccc"], "nums": [1, 2, 3]}),
+    );
+    assert_eq!(out.data["upper"], json!(["A", "BB", "CCC"]));
+    assert_eq!(out.data["long"], json!(["ccc"]));
+    assert_eq!(out.data["any_short"], json!(true));
+    assert_eq!(out.data["all_strings"], json!(true));
+    assert_eq!(out.data["doubled"], json!([2, 4, 6]));
+    assert_eq!(
+        out.data["pruned"],
+        json!([1, 3]),
+        "deleted() drops elements"
+    );
+}
+
+#[test]
+fn lambda_scoping_sees_outer_variables_and_shadows() {
+    let out = map(
+        r#"
+let threshold = 2
+let x = "outer"
+root.over = this.nums.filter(n -> n > $threshold)
+root.shadowed = this.nums.map_each(x -> $x)
+root.outer_after = $x
+"#,
+        json!({"nums": [1, 2, 3, 4]}),
+    );
+    assert_eq!(out.data["over"], json!([3, 4]));
+    assert_eq!(
+        out.data["shadowed"],
+        json!([1, 2, 3, 4]),
+        "lambda param shadows the outer let inside the body"
+    );
+    assert_eq!(
+        out.data["outer_after"], "outer",
+        "shadowing does not leak out"
+    );
+}
+
+#[test]
+fn sort_unique_flatten() {
+    let out = map(
+        r#"
+root.sorted = this.nums.sort()
+root.names = this.names.sort()
+root.uniq = this.dups.unique()
+root.flat = this.nested.flatten()
+"#,
+        json!({
+            "nums": [3, 1, 2],
+            "names": ["b", "a"],
+            "dups": [1, 2, 1, 3, 2],
+            "nested": [[1, 2], [3], 4]
+        }),
+    );
+    assert_eq!(out.data["sorted"], json!([1, 2, 3]));
+    assert_eq!(out.data["names"], json!(["a", "b"]));
+    assert_eq!(out.data["uniq"], json!([1, 2, 3]));
+    assert_eq!(out.data["flat"], json!([1, 2, 3, 4]));
+}
+
+#[test]
+fn lambda_errors() {
+    let err = map_err(
+        "root.x = this.nums.filter(n -> n + 1)",
+        json!({"nums": [1]}),
+    );
+    assert!(err.contains("must return a bool"), "got: {err}");
+
+    let err = map_err("root.x = this.nums.map_each(1)", json!({"nums": [1]}));
+    assert!(err.contains("takes a lambda"), "got: {err}");
+
+    let err = map_err("root.x = (n -> n)", json!({}));
+    assert!(
+        err.contains("expected )"),
+        "a lambda outside a method argument fails to parse; got: {err}"
+    );
+}
+
+#[test]
+fn expression_checks() {
+    use super::Expression;
+    let msg = Message::new(json!({"kind": "vm", "cpus": 8})).with_meta("stream", "s1");
+
+    let check = Expression::parse(r#"this.kind == "vm" && this.cpus > 4"#).unwrap();
+    assert!(check.eval_bool(&msg).unwrap());
+
+    let check = Expression::parse(r#"meta("stream").has_prefix("s")"#).unwrap();
+    assert!(check.eval_bool(&msg).unwrap());
+
+    let err = Expression::parse("this.cpus").unwrap().eval_bool(&msg);
+    assert!(format!("{:#}", err.unwrap_err()).contains("must evaluate to a bool"));
+
+    assert!(Expression::parse("this.kind == \"vm\" extra").is_err());
+}

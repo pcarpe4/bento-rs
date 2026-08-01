@@ -99,6 +99,7 @@ impl Registry {
         r.register_output("discard", crate::outputs::discard::new);
         r.register_output("file", crate::outputs::file::new);
         r.register_output("stdout", crate::outputs::stdout::new);
+        r.register_output("switch", crate::outputs::switch::new);
         r.register_output("http_client", crate::outputs::http_client::new);
         r.register_output("mongodb", crate::outputs::mongodb::new);
         r

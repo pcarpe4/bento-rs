@@ -7,3 +7,4 @@ pub mod file;
 pub mod http_client;
 pub mod mongodb;
 pub mod stdout;
+pub mod switch;
