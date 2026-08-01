@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A single in-flight record: a structured payload plus metadata describing
 /// its origin, carried through the pipeline.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub data: serde_json::Value,
     pub meta: BTreeMap<String, String>,

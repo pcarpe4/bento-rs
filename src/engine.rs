@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 use log::{error, info, warn};
 use tokio::sync::watch;
 
+use crate::buffer::{FileBuffer, FileBufferConf};
 use crate::config::{batching_from, interval_from, Batching, StreamConf};
 use crate::message::Message;
 use crate::metrics::{Metrics, StreamMetrics};
@@ -16,10 +17,14 @@ type Ack = tokio::sync::oneshot::Sender<std::result::Result<(), String>>;
 /// A fully constructed stream: input -> processors -> output. Polling
 /// inputs are collected on an interval; streaming inputs deliver
 /// transactions that are acknowledged only after the output write succeeds,
-/// optionally shaped into larger batches by a `batching` block.
+/// optionally shaped into larger batches by a `batching` block. With a
+/// `buffer` configured, input and output are decoupled through a durable
+/// on-disk log instead: appends are acknowledged once fsync'd, and the
+/// drain side delivers independently.
 pub struct Stream {
     input_type: String,
     kind: InputKind,
+    buffer: Option<FileBufferConf>,
     core: Core,
 }
 
@@ -87,9 +92,33 @@ impl Stream {
             .new_output(&conf.output.type_name, &conf.output.config)
             .with_context(|| format!("stream {name:?} output"))?;
 
+        let buffer = match &conf.buffer {
+            None => None,
+            Some(plugin) if plugin.type_name == "file" => Some(
+                serde_yaml::from_value::<FileBufferConf>(plugin.config.clone())
+                    .with_context(|| format!("stream {name:?} buffer"))?,
+            ),
+            Some(plugin) => bail!(
+                "stream {name:?} buffer: unknown buffer {:?}, available: [\"file\"]",
+                plugin.type_name
+            ),
+        };
+        if buffer.is_some() {
+            if let InputKind::Streaming {
+                batching: Some(_), ..
+            } = &kind
+            {
+                bail!(
+                    "stream {name:?}: batching and a buffer cannot be combined \
+                     (the buffer drain already batches reads)"
+                );
+            }
+        }
+
         Ok(Self {
             input_type: conf.input.type_name.clone(),
             kind,
+            buffer,
             core: Core {
                 name: name.to_string(),
                 processors,
@@ -104,16 +133,20 @@ impl Stream {
         let Stream {
             input_type,
             kind,
+            buffer,
             core,
         } = self;
-        match kind {
-            InputKind::Poll { input, interval } => {
-                core.run_poll(input, interval, &input_type, shutdown).await
-            }
-            InputKind::Streaming { input, batching } => {
-                core.run_streaming(input, batching, &input_type, shutdown)
-                    .await
-            }
+        match buffer {
+            Some(conf) => core.run_buffered(kind, &conf, &input_type, shutdown).await,
+            None => match kind {
+                InputKind::Poll { input, interval } => {
+                    core.run_poll(input, interval, &input_type, shutdown).await
+                }
+                InputKind::Streaming { input, batching } => {
+                    core.run_streaming(input, batching, &input_type, shutdown)
+                        .await
+                }
+            },
         }
         if let Err(err) = core.output.close().await {
             error!("stream {:?} failed to close output: {err:#}", core.name);
@@ -131,10 +164,21 @@ impl Stream {
         output: Arc<dyn Output>,
         batching: Option<Batching>,
     ) -> (Self, Arc<StreamMetrics>) {
+        Self::test_streaming_with_buffer(name, input, output, batching, None)
+    }
+
+    pub(crate) fn test_streaming_with_buffer(
+        name: &str,
+        input: Box<dyn StreamInput>,
+        output: Arc<dyn Output>,
+        batching: Option<Batching>,
+        buffer: Option<FileBufferConf>,
+    ) -> (Self, Arc<StreamMetrics>) {
         let metrics = Metrics::new().stream(name);
         let stream = Self {
             input_type: "test".to_string(),
             kind: InputKind::Streaming { input, batching },
+            buffer,
             core: Core {
                 name: name.to_string(),
                 processors: Vec::new(),
@@ -148,11 +192,7 @@ impl Stream {
 
 impl Core {
     fn stamp(&self, batch: &mut [Message], input_type: &str) {
-        for msg in batch.iter_mut() {
-            msg.meta.insert("stream".to_string(), self.name.clone());
-            msg.meta
-                .insert("input_type".to_string(), input_type.to_string());
-        }
+        stamp(batch, &self.name, input_type);
     }
 
     /// Polls the input on its interval until `shutdown` fires. Delivery is
@@ -331,6 +371,83 @@ impl Core {
         }
     }
 
+    /// Buffered mode: a writer task appends every incoming batch to the
+    /// durable log (acknowledging upstream once fsync'd), while this drain
+    /// loop reads batches back, processes and delivers them, and commits
+    /// its position. A crash between delivery and commit replays the
+    /// batch on the next run — at-least-once across restarts.
+    async fn run_buffered(
+        &self,
+        kind: InputKind,
+        conf: &FileBufferConf,
+        input_type: &str,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let buffer = match FileBuffer::open(conf) {
+            Ok(buffer) => Arc::new(buffer),
+            Err(err) => {
+                error!("stream {:?} failed to open buffer: {err:#}", self.name);
+                return;
+            }
+        };
+
+        let (done_tx, mut done_rx) = watch::channel(false);
+        let writer = tokio::spawn(feed_buffer(
+            kind,
+            buffer.clone(),
+            self.name.clone(),
+            input_type.to_string(),
+            self.metrics.clone(),
+            shutdown.clone(),
+            done_tx,
+        ));
+
+        let mut pos = buffer.committed();
+        loop {
+            let (batch, next) = match buffer.read_batch(pos, 500) {
+                Ok(read) => read,
+                Err(err) => {
+                    error!("stream {:?} buffer read failed: {err:#}", self.name);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        _ = shutdown.changed() => break,
+                    }
+                }
+            };
+            if batch.is_empty() {
+                if *done_rx.borrow() {
+                    info!("stream {:?} buffer drained", self.name);
+                    break;
+                }
+                tokio::select! {
+                    _ = buffer.notify.notified() => {}
+                    _ = done_rx.changed() => {}
+                    _ = shutdown.changed() => break,
+                }
+                continue;
+            }
+
+            match self.apply_processors(batch).await {
+                Ok(batch) => {
+                    if !batch.is_empty() && !self.deliver(&batch, &mut shutdown).await {
+                        break; // shutdown during delivery; batch stays buffered
+                    }
+                }
+                // The batch is already durable; dropping it here would loop
+                // forever, so a processor failure skips it.
+                Err(err) => error!(
+                    "stream {:?} processor failed (batch skipped): {err:#}",
+                    self.name
+                ),
+            }
+            if let Err(err) = buffer.commit(next) {
+                error!("stream {:?} buffer commit failed: {err:#}", self.name);
+            }
+            pos = next;
+        }
+        let _ = writer.await;
+    }
+
     async fn apply_processors(&self, mut batch: Vec<Message>) -> Result<Vec<Message>> {
         for processor in &self.processors {
             batch = processor.process(batch).await?;
@@ -373,6 +490,100 @@ impl Core {
                 }
             }
         }
+    }
+}
+
+/// The buffered-mode writer: pulls from the input and appends to the
+/// durable log, acknowledging streaming transactions as soon as the
+/// append is fsync'd (durability is the delivery guarantee here). Signals
+/// `done` when the input is exhausted.
+async fn feed_buffer(
+    kind: InputKind,
+    buffer: Arc<FileBuffer>,
+    name: String,
+    input_type: String,
+    metrics: Arc<StreamMetrics>,
+    mut shutdown: watch::Receiver<bool>,
+    done: watch::Sender<bool>,
+) {
+    let append = |batch: &mut Vec<Message>| -> std::result::Result<(), String> {
+        stamp(batch, &name, &input_type);
+        metrics.received.fetch_add(batch.len() as u64, Relaxed);
+        buffer
+            .append(batch)
+            .map_err(|err| format!("buffer append failed: {err:#}"))
+    };
+
+    match kind {
+        InputKind::Poll { input, interval } => loop {
+            match input.poll().await {
+                Ok(mut batch) => {
+                    info!("stream {name:?} collected {} messages", batch.len());
+                    if let Err(err) = append(&mut batch) {
+                        error!("stream {name:?} {err} (batch lost, will re-poll)");
+                    }
+                }
+                Err(err) => {
+                    error!("stream {name:?} input poll failed: {err:#}");
+                    metrics.input_errors.fetch_add(1, Relaxed);
+                }
+            }
+            if interval.is_zero() {
+                info!("stream {name:?} finished after one poll");
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = shutdown.changed() => break,
+            }
+        },
+        InputKind::Streaming { mut input, .. } => {
+            loop {
+                let next = tokio::select! {
+                    next = input.read() => next,
+                    _ = shutdown.changed() => break,
+                };
+                match next {
+                    Ok(Some(Transaction { mut batch, ack })) => {
+                        let result = append(&mut batch);
+                        if let Some(ack) = ack {
+                            let _ = ack.send(result.clone());
+                        }
+                        if let Err(err) = result {
+                            error!("stream {name:?} {err}");
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                _ = shutdown.changed() => break,
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        info!("stream {name:?} input finished");
+                        break;
+                    }
+                    Err(err) => {
+                        error!("stream {name:?} input read failed: {err:#}");
+                        metrics.input_errors.fetch_add(1, Relaxed);
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            _ = shutdown.changed() => break,
+                        }
+                    }
+                }
+            }
+            if let Err(err) = input.close().await {
+                error!("stream {name:?} failed to close input: {err:#}");
+            }
+        }
+    }
+    let _ = done.send(true);
+}
+
+fn stamp(batch: &mut [Message], name: &str, input_type: &str) {
+    for msg in batch.iter_mut() {
+        msg.meta.insert("stream".to_string(), name.to_string());
+        msg.meta
+            .insert("input_type".to_string(), input_type.to_string());
     }
 }
 

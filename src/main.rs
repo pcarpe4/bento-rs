@@ -4,6 +4,7 @@
 
 mod api;
 mod bloblang;
+mod buffer;
 mod config;
 #[cfg(test)]
 mod config_test;

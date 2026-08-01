@@ -166,3 +166,72 @@ async fn batching_flushes_on_period() {
     let _ = shutdown_tx.send(true);
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn buffered_stream_acks_on_persist_not_on_delivery() {
+    /// Fails the first write, succeeds afterwards.
+    struct FlakyOutput {
+        failures_left: Mutex<u32>,
+        writes: Arc<Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait]
+    impl Output for FlakyOutput {
+        async fn write(&self, batch: &[Message]) -> Result<()> {
+            let mut left = self.failures_left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                anyhow::bail!("simulated outage");
+            }
+            self.writes.lock().unwrap().push(batch.len());
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "bento-rs-engine-buffer-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (txn, ack) = transaction(2);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (stream, metrics) = Stream::test_streaming_with_buffer(
+        "t",
+        Box::new(Scripted {
+            transactions: VecDeque::from([txn]),
+        }),
+        Arc::new(FlakyOutput {
+            failures_left: Mutex::new(1),
+            writes: writes.clone(),
+        }),
+        None,
+        Some(crate::buffer::FileBufferConf {
+            directory: dir.to_string_lossy().to_string(),
+            segment_bytes: 1 << 20,
+        }),
+    );
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(stream.run(shutdown_rx));
+
+    // The ack resolves as soon as the append is fsync'd — while the
+    // output is still failing its first attempt.
+    let acked = tokio::time::timeout(Duration::from_millis(500), ack)
+        .await
+        .expect("ack should not wait for delivery")
+        .unwrap();
+    assert_eq!(acked, Ok(()));
+
+    // The stream finishes once the retry succeeds and the buffer drains.
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("stream should finish after the retry")
+        .unwrap();
+    assert_eq!(*writes.lock().unwrap(), vec![2]);
+    assert_eq!(metrics.received.load(Relaxed), 2);
+    assert_eq!(metrics.sent.load(Relaxed), 2);
+    assert_eq!(metrics.output_errors.load(Relaxed), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

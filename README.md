@@ -196,6 +196,31 @@ negatively acknowledges on processing failure/shutdown). `http_server`
 holds its HTTP response on that ack — a client that got a 200 knows its
 data reached the output, and anything else means "retry".
 
+### Durable buffer
+
+Adding a `buffer` section decouples input from output through an on-disk
+write-ahead log, making at-least-once hold across restarts:
+
+```yaml
+input:
+  http_server: {address: 0.0.0.0:4195}
+buffer:
+  file:
+    directory: /var/lib/bento/buffer/events
+    segment_bytes: 16777216   # per-segment rotation size (default 16 MiB)
+output:
+  mongodb: {url: "${MONGO_URL}", database: infra, collection: events}
+```
+
+The input side appends each batch and fsyncs before acknowledging — with
+a buffer, `http_server`'s 200 means "durably persisted" rather than
+"delivered" — while the drain side reads batches back, runs the
+processors, delivers with the usual retries, and then commits its
+position (atomic write, fully-consumed segments deleted). A crash between
+delivery and commit replays that batch on the next run; a partial record
+from a crash mid-append is truncated on open. A slow or down output no
+longer stalls the input — the backlog accumulates on disk instead.
+
 ## Extending
 
 A new component is one module implementing a one-method async trait plus a
@@ -232,7 +257,8 @@ features not yet ported, roughly in intended order:
       come
 - [x] **Streams REST API** — `--api` serves add/get/update/remove at
       `/streams[/{name}]`
-- [ ] **Buffers** — durable on-disk buffering between input and output
+- [x] **Buffers** — durable segmented `file` buffer between input and
+      output (see above)
 - [x] **Batching controls** — count/period shaping on streaming inputs;
       byte-size and expression-based flushing to come
 - [x] **Metrics** — Prometheus `/metrics` + `/ping` via `--metrics`

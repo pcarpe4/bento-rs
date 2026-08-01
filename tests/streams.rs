@@ -782,3 +782,37 @@ output:
     assert_eq!(vm["data"]["kind"], "vm");
     assert_eq!(vms.lines().count(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_stream_delivers_and_persists_offset() {
+    let dir = std::env::temp_dir()
+        .join(format!("bento-rs-test-buffer-{}", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let config = format!(
+        r#"
+input:
+  generate:
+    json: {{a: 1}}
+    count: 3
+    interval: 0s
+buffer:
+  file:
+    directory: {dir}
+output:
+  stdout: {{}}
+"#
+    );
+    let lines = tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["data"]["a"], 1);
+    assert_eq!(lines[0]["meta"]["input_type"], "generate");
+    let offset = std::fs::read_to_string(format!("{dir}/offset.json")).unwrap();
+    assert!(offset.contains("\"segment\""), "got: {offset}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

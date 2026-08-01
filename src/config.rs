@@ -65,10 +65,13 @@ pub struct PipelineConf {
     pub processors: Vec<PluginConf>,
 }
 
-/// One stream: input -> pipeline.processors -> output.
+/// One stream: input -> pipeline.processors -> output, with an optional
+/// durable buffer between input and pipeline.
 #[derive(Debug, Deserialize)]
 pub struct StreamConf {
     pub input: PluginConf,
+    #[serde(default)]
+    pub buffer: Option<PluginConf>,
     #[serde(default)]
     pub pipeline: PipelineConf,
     pub output: PluginConf,
