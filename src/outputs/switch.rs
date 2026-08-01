@@ -46,7 +46,10 @@ struct SwitchDestination {
     cases: Vec<Case>,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Output>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    resources: &crate::resources::Resources,
+) -> Result<Box<dyn Output>> {
     let cfg: SwitchConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.cases.is_empty() {
         bail!("config field \"cases\" is required");
@@ -61,7 +64,7 @@ pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Output>> {
             Some(Expression::parse(&case.check).with_context(|| format!("switch case {i} check"))?)
         };
         let output = registry
-            .new_output(&case.output.type_name, &case.output.config)
+            .new_output(&case.output.type_name, &case.output.config, resources)
             .with_context(|| format!("switch case {i} output"))?;
         cases.push(Case {
             check,

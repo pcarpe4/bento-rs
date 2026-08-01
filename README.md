@@ -100,6 +100,7 @@ don't take `batching`; they already deliver one batch per poll.
 
 | Processors | |
 |------------|---|
+| `cache`    | set/get/add/delete against a named cache; `add` drops duplicates |
 | `dedupe`   | Drop messages whose key at a path was already seen (in-memory, FIFO-capped) |
 | `filter`   | Keep messages where a dot-path exists / equals a value |
 | `http`     | Per-message HTTP request: enrich at `result_path` or replace the payload |
@@ -138,6 +139,40 @@ retries the whole batch (at-least-once per child, as with `broker`).
 
 `log` and `http` templates interpolate `${meta:key}` and `${data:path}`
 anywhere in the string.
+
+## Caches & rate limits
+
+Streams declare labelled resources with the upstream shape and reference
+them from components; a resource is shared by everything in the stream
+that names it:
+
+```yaml
+cache_resources:
+  - label: seen
+    memory: {default_ttl: 10m, max_entries: 100000}
+rate_limit_resources:
+  - label: api
+    local: {count: 10, interval: 1s}
+input:
+  http_client:
+    urls: [https://api.example.com/v1/assets]
+    rate_limit: api          # shared window across all requests
+pipeline:
+  processors:
+    - cache:
+        resource: seen
+        operator: add        # drop messages whose key was seen (TTL'd)
+        key: "${data:serial}"
+output:
+  stdout: {}
+```
+
+The `memory` cache supports `default_ttl` and FIFO-capped `max_entries`;
+the `local` rate limit allows `count` acquisitions per `interval` and
+delays the rest. `rate_limit` is accepted by the `http_client` input
+(per request), the `http` processor (per message) and the `http_client`
+output (per batch). The `cache` processor's `get` writes the cached
+value (or null) to `result_path`.
 
 ## Bloblang (`mapping`)
 
@@ -263,7 +298,8 @@ features not yet ported, roughly in intended order:
       byte-size and expression-based flushing to come
 - [x] **Metrics** — Prometheus `/metrics` + `/ping` via `--metrics`
 - [ ] **Broker connectors** — Kafka, NATS, AMQP, MQTT inputs/outputs
-- [ ] **Caches & rate limits** — shared named resources
+- [x] **Caches & rate limits** — labelled `memory` caches and `local`
+      rate limits, shared within a stream (see above)
 - [x] **Output broker** — `broker` fan-out and Bloblang-checked `switch`
       routing
 

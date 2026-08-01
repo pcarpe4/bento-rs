@@ -36,7 +36,10 @@ struct HttpServerSource {
     server: Option<tokio::task::JoinHandle<()>>,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn StreamInput>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn StreamInput>> {
     let cfg: HttpServerConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     let address: SocketAddr = cfg
         .address

@@ -20,7 +20,10 @@ struct MappingProcessor {
     mapping: Mapping,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Processor>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Processor>> {
     let src = raw
         .as_str()
         .context("mapping config must be a string containing the mapping")?;

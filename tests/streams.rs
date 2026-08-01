@@ -816,3 +816,62 @@ output:
     assert!(offset.contains("\"segment\""), "got: {offset}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_add_drops_duplicates_with_named_resource() {
+    let data_path = std::env::temp_dir()
+        .join(format!(
+            "bento-rs-test-cachedata-{}.jsonl",
+            std::process::id()
+        ))
+        .to_string_lossy()
+        .to_string();
+    std::fs::write(
+        &data_path,
+        "{\"serial\":\"SN-1\"}\n{\"serial\":\"SN-2\"}\n{\"serial\":\"SN-1\"}\n",
+    )
+    .unwrap();
+    let config = format!(
+        r#"
+cache_resources:
+  - label: seen
+    memory:
+      default_ttl: 5m
+input:
+  file:
+    paths: [{data_path}]
+    interval: 0s
+pipeline:
+  processors:
+    - cache:
+        resource: seen
+        operator: add
+        key: "${{data:serial}}"
+output:
+  stdout: {{}}
+"#
+    );
+    let lines = tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_file(&data_path);
+
+    assert_eq!(lines.len(), 2, "duplicate SN-1 dropped by cache add");
+    assert_eq!(lines[0]["data"]["serial"], "SN-1");
+    assert_eq!(lines[1]["data"]["serial"], "SN-2");
+}
+
+#[test]
+fn lint_rejects_unknown_resource_label() {
+    let (bad, _f) = write_temp_config(
+        "input:\n  generate:\n    json: {}\npipeline:\n  processors:\n    - cache:\n        resource: nope\n        operator: get\n        key: k\noutput:\n  stdout: {}\n",
+    );
+    let fail = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args(["lint", &bad])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&bad);
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("unknown cache resource"), "got: {stderr}");
+}

@@ -11,6 +11,7 @@ use crate::config::{batching_from, interval_from, Batching, StreamConf};
 use crate::message::Message;
 use crate::metrics::{Metrics, StreamMetrics};
 use crate::registry::{Input, Output, Processor, Registry, StreamInput, Transaction};
+use crate::resources::Resources;
 
 type Ack = tokio::sync::oneshot::Sender<std::result::Result<(), String>>;
 
@@ -55,10 +56,13 @@ impl Stream {
         registry: &Registry,
         metrics: &Metrics,
     ) -> Result<Self> {
+        let resources = Resources::build(&conf.cache_resources, &conf.rate_limit_resources)
+            .with_context(|| format!("stream {name:?} resources"))?;
+
         let kind = if registry.has_stream_input(&conf.input.type_name) {
             InputKind::Streaming {
                 input: registry
-                    .new_stream_input(&conf.input.type_name, &conf.input.config)
+                    .new_stream_input(&conf.input.type_name, &conf.input.config, &resources)
                     .with_context(|| format!("stream {name:?} input"))?,
                 batching: batching_from(&conf.input.config)
                     .with_context(|| format!("stream {name:?} input"))?,
@@ -72,7 +76,7 @@ impl Stream {
             }
             InputKind::Poll {
                 input: registry
-                    .new_input(&conf.input.type_name, &conf.input.config)
+                    .new_input(&conf.input.type_name, &conf.input.config, &resources)
                     .with_context(|| format!("stream {name:?} input"))?,
                 interval: interval_from(&conf.input.config)
                     .with_context(|| format!("stream {name:?} input"))?,
@@ -83,13 +87,13 @@ impl Stream {
         for (i, p) in conf.pipeline.processors.iter().enumerate() {
             processors.push(
                 registry
-                    .new_processor(&p.type_name, &p.config)
+                    .new_processor(&p.type_name, &p.config, &resources)
                     .with_context(|| format!("stream {name:?} processor {i}"))?,
             );
         }
 
         let output = registry
-            .new_output(&conf.output.type_name, &conf.output.config)
+            .new_output(&conf.output.type_name, &conf.output.config, &resources)
             .with_context(|| format!("stream {name:?} output"))?;
 
         let buffer = match &conf.buffer {

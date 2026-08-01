@@ -27,7 +27,10 @@ struct GenerateInput {
     cfg: GenerateConfig,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Input>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Input>> {
     let cfg: GenerateConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     Ok(Box::new(GenerateInput { cfg }))
 }

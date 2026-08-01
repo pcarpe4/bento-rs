@@ -20,20 +20,32 @@ struct HttpApiConfig {
     insecure_skip_verify: bool,
     #[serde(default = "super::default_timeout")]
     timeout: String,
+    /// Optional rate limit resource label applied per request.
+    #[serde(default)]
+    rate_limit: String,
 }
 
 struct HttpApiSource {
     cfg: HttpApiConfig,
     client: reqwest::Client,
+    rate_limit: Option<std::sync::Arc<crate::resources::LocalRateLimit>>,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Input>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    resources: &crate::resources::Resources,
+) -> Result<Box<dyn Input>> {
     let cfg: HttpApiConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.urls.is_empty() {
         bail!("config field \"urls\" is required");
     }
     let client = super::build_http_client(parse_duration(&cfg.timeout)?, cfg.insecure_skip_verify)?;
-    Ok(Box::new(HttpApiSource { cfg, client }))
+    let rate_limit = resources.optional_rate_limit(&cfg.rate_limit)?;
+    Ok(Box::new(HttpApiSource {
+        cfg,
+        client,
+        rate_limit,
+    }))
 }
 
 #[async_trait]
@@ -41,6 +53,9 @@ impl Input for HttpApiSource {
     async fn poll(&self) -> Result<Vec<Message>> {
         let mut batch = Vec::new();
         for url in &self.cfg.urls {
+            if let Some(limit) = &self.rate_limit {
+                limit.acquire().await;
+            }
             let mut req = self.client.get(url).header("Accept", "application/json");
             for (k, v) in &self.cfg.headers {
                 req = req.header(k, v);

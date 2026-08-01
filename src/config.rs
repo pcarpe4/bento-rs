@@ -66,7 +66,8 @@ pub struct PipelineConf {
 }
 
 /// One stream: input -> pipeline.processors -> output, with an optional
-/// durable buffer between input and pipeline.
+/// durable buffer between input and pipeline, plus labelled shared
+/// resources (parsed by `resources::Resources::build`).
 #[derive(Debug, Deserialize)]
 pub struct StreamConf {
     pub input: PluginConf,
@@ -75,6 +76,10 @@ pub struct StreamConf {
     #[serde(default)]
     pub pipeline: PipelineConf,
     pub output: PluginConf,
+    #[serde(default)]
+    pub cache_resources: Vec<serde_yaml::Value>,
+    #[serde(default)]
+    pub rate_limit_resources: Vec<serde_yaml::Value>,
 }
 
 /// Substitutes `${VAR}` references with environment variable values. Unset

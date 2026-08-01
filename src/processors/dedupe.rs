@@ -28,7 +28,10 @@ struct DedupeProcessor {
     seen: Mutex<(HashSet<String>, VecDeque<String>)>,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Processor>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Processor>> {
     let cfg: DedupeConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.path.is_empty() {
         bail!("config field \"path\" is required");

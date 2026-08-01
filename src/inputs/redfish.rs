@@ -38,7 +38,10 @@ struct RedfishSource {
     client: reqwest::Client,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Input>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Input>> {
     let mut cfg: RedfishConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.urls.is_empty() {
         bail!("config field \"urls\" is required");

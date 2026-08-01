@@ -19,6 +19,7 @@ mod metrics;
 mod outputs;
 mod processors;
 mod registry;
+mod resources;
 
 use log::{error, info};
 use tokio::sync::watch;

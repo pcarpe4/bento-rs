@@ -25,7 +25,10 @@ struct MongoDestination {
     client: OnceCell<mongodb::Client>,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Output>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Output>> {
     let cfg: MongoConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     for (value, field) in [
         (&cfg.url, "url"),

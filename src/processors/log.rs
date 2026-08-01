@@ -24,7 +24,10 @@ struct LogProcessor {
     level: log::Level,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Processor>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Processor>> {
     let cfg: LogConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     if cfg.message.is_empty() {
         bail!("config field \"message\" is required");

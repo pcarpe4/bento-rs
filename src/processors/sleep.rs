@@ -18,7 +18,10 @@ struct SleepProcessor {
     duration: std::time::Duration,
 }
 
-pub fn new(raw: &serde_yaml::Value) -> Result<Box<dyn Processor>> {
+pub fn new(
+    raw: &serde_yaml::Value,
+    _resources: &crate::resources::Resources,
+) -> Result<Box<dyn Processor>> {
     let cfg: SleepConfig = serde_yaml::from_value(raw.clone()).context("invalid config")?;
     let duration = parse_duration(&cfg.duration).context("invalid duration")?;
     Ok(Box::new(SleepProcessor { duration }))
