@@ -479,3 +479,49 @@ fn expression_checks() {
 
     assert!(Expression::parse("this.kind == \"vm\" extra").is_err());
 }
+
+#[test]
+fn regex_methods() {
+    let out = map(
+        r##"
+root.is_idrac = this.host.re_match("^idrac-\\d+$")
+root.not_match = this.host.re_match("^ilo-")
+root.digits = this.line.re_find_all("\\d+")
+root.masked = this.line.re_replace_all("\\d", "#")
+root.swapped = this.host.re_replace_all("^(\\w+)-(\\d+)$", "$2-$1")
+"##,
+        json!({"host": "idrac-042", "line": "rack 12 slot 7"}),
+    );
+    assert_eq!(out.data["is_idrac"], json!(true));
+    assert_eq!(out.data["not_match"], json!(false));
+    assert_eq!(out.data["digits"], json!(["12", "7"]));
+    assert_eq!(out.data["masked"], "rack ## slot #");
+    assert_eq!(out.data["swapped"], "042-idrac", "capture groups work");
+
+    let err = map_err("root.x = \"a\".re_match(\"[\")", json!({}));
+    assert!(err.contains("invalid regex"), "got: {err}");
+}
+
+#[test]
+fn timestamp_methods() {
+    let out = map(
+        r#"
+root.epoch = "1970-01-01T00:00:00Z".ts_unix()
+root.known = "2024-01-15T10:30:00Z".ts_unix()
+root.offset = "1970-01-01T02:00:00+02:00".ts_unix()
+root.fractional = "2024-01-15T10:30:00.123Z".ts_unix()
+root.formatted = this.at.ts_rfc3339()
+root.roundtrip = this.at.ts_rfc3339().ts_unix()
+"#,
+        json!({"at": 1_705_314_600}),
+    );
+    assert_eq!(out.data["epoch"], json!(0));
+    assert_eq!(out.data["known"], json!(1_705_314_600));
+    assert_eq!(out.data["offset"], json!(0), "offset normalized to UTC");
+    assert_eq!(out.data["fractional"], json!(1_705_314_600));
+    assert_eq!(out.data["formatted"], "2024-01-15T10:30:00Z");
+    assert_eq!(out.data["roundtrip"], json!(1_705_314_600));
+
+    let err = map_err("root.x = \"yesterday\".ts_unix()", json!({}));
+    assert!(err.contains("RFC 3339"), "got: {err}");
+}

@@ -875,3 +875,361 @@ fn lint_rejects_unknown_resource_label() {
     let stderr = String::from_utf8_lossy(&fail.stderr);
     assert!(stderr.contains("unknown cache resource"), "got: {stderr}");
 }
+
+/// A mock core-NATS server: greets with INFO, replays `to_send` as MSGs
+/// when the client subscribes, records PUBs, answers PING.
+async fn spawn_nats_server(
+    to_send: Vec<(&'static str, String)>,
+    pubs: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let to_send = to_send.clone();
+            let pubs = pubs.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                write_half
+                    .write_all(b"INFO {\"server_id\":\"mock\"}\r\n")
+                    .await
+                    .ok();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    match parts.first().copied() {
+                        Some("SUB") => {
+                            for (subject, payload) in &to_send {
+                                let msg =
+                                    format!("MSG {subject} 1 {}\r\n{payload}\r\n", payload.len());
+                                write_half.write_all(msg.as_bytes()).await.ok();
+                            }
+                        }
+                        Some("PUB") => {
+                            let subject = parts.get(1).unwrap_or(&"").to_string();
+                            let size: usize = parts.last().unwrap_or(&"0").parse().unwrap_or(0);
+                            let mut payload = vec![0u8; size + 2];
+                            reader.read_exact(&mut payload).await.ok();
+                            payload.truncate(size);
+                            pubs.lock()
+                                .unwrap()
+                                .push((subject, String::from_utf8_lossy(&payload).to_string()));
+                        }
+                        Some("PING") => {
+                            write_half.write_all(b"PONG\r\n").await.ok();
+                        }
+                        _ => {} // CONNECT etc.
+                    }
+                }
+            });
+        }
+    });
+    format!("nats://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nats_output_publishes_batch() {
+    let pubs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = spawn_nats_server(Vec::new(), pubs.clone()).await;
+
+    let config = format!(
+        r#"
+input:
+  generate:
+    json: {{host: n1}}
+    count: 2
+    interval: 0s
+output:
+  nats:
+    url: {url}
+    subject: "telemetry.${{data:host}}"
+"#
+    );
+    tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+
+    let pubs = pubs.lock().unwrap();
+    assert_eq!(pubs.len(), 2);
+    assert_eq!(pubs[0].0, "telemetry.n1", "subject interpolated");
+    let payload: serde_json::Value = serde_json::from_str(&pubs[0].1).unwrap();
+    assert_eq!(payload["host"], "n1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nats_input_receives_subscribed_messages() {
+    let url = spawn_nats_server(
+        vec![
+            ("sensors.a", r#"{"temp":21}"#.to_string()),
+            ("sensors.b", "plain".to_string()),
+        ],
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    )
+    .await;
+
+    let (config_path, _f) = write_temp_config(&format!(
+        "input:\n  nats:\n    url: {url}\n    subject: \"sensors.>\"\noutput:\n  stdout: {{}}\n"
+    ));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args(["run", &config_path])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Read exactly two delivered lines, then stop the stream.
+    let stdout = child.stdout.take().unwrap();
+    let lines = tokio::task::spawn_blocking(move || {
+        use std::io::BufRead;
+        std::io::BufReader::new(stdout)
+            .lines()
+            .take(2)
+            .map(|l| serde_json::from_str::<serde_json::Value>(&l.unwrap()).unwrap())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap();
+    child.kill().unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&config_path);
+
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["data"]["temp"], 21);
+    assert_eq!(lines[0]["meta"]["subject"], "sensors.a");
+    assert_eq!(lines[0]["meta"]["input_type"], "nats");
+    assert_eq!(lines[1]["data"]["raw"], "plain");
+}
+
+/// Minimal MQTT 3.1.1 packet framing for the mock broker.
+mod mqtt_wire {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    pub fn encode(first: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![first];
+        let mut remaining = payload.len();
+        loop {
+            let mut byte = (remaining % 128) as u8;
+            remaining /= 128;
+            if remaining > 0 {
+                byte |= 0x80;
+            }
+            packet.push(byte);
+            if remaining == 0 {
+                break;
+            }
+        }
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    pub async fn read_packet(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let first = stream.read_u8().await.ok()?;
+        let mut remaining = 0usize;
+        let mut shift = 0;
+        loop {
+            let byte = stream.read_u8().await.ok()?;
+            remaining |= ((byte & 0x7f) as usize) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let mut payload = vec![0u8; remaining];
+        stream.read_exact(&mut payload).await.ok()?;
+        Some((first, payload))
+    }
+
+    /// PUBLISH to the client: QoS 1, packet id 1.
+    pub fn publish_qos1(topic: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        body.extend_from_slice(topic.as_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes()); // packet id
+        body.extend_from_slice(payload);
+        encode(0x32, &body)
+    }
+
+    pub async fn write(stream: &mut TcpStream, packet: &[u8]) {
+        let _ = stream.write_all(packet).await;
+        let _ = stream.flush().await;
+    }
+}
+
+/// A mock MQTT 3.1.1 broker: answers CONNECT/SUBSCRIBE/PING, records
+/// client PUBLISHes (PUBACKing QoS 1), sends `to_send` after SUBSCRIBE,
+/// and flags received PUBACKs.
+async fn spawn_mqtt_broker(
+    to_send: Vec<(&'static str, String)>,
+    published: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    puback_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let to_send = to_send.clone();
+            let published = published.clone();
+            let puback_seen = puback_seen.clone();
+            tokio::spawn(async move {
+                while let Some((first, payload)) = mqtt_wire::read_packet(&mut stream).await {
+                    match first >> 4 {
+                        1 => {
+                            // CONNECT -> CONNACK (accepted)
+                            mqtt_wire::write(&mut stream, &mqtt_wire::encode(0x20, &[0, 0])).await;
+                        }
+                        8 => {
+                            // SUBSCRIBE -> SUBACK (grant QoS 1), then replay
+                            let pkid = [payload[0], payload[1]];
+                            mqtt_wire::write(
+                                &mut stream,
+                                &mqtt_wire::encode(0x90, &[pkid[0], pkid[1], 1]),
+                            )
+                            .await;
+                            for (topic, body) in &to_send {
+                                mqtt_wire::write(
+                                    &mut stream,
+                                    &mqtt_wire::publish_qos1(topic, body.as_bytes()),
+                                )
+                                .await;
+                            }
+                        }
+                        3 => {
+                            // PUBLISH from the client
+                            let qos = (first >> 1) & 0x03;
+                            let topic_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+                            let topic =
+                                String::from_utf8_lossy(&payload[2..2 + topic_len]).to_string();
+                            let mut rest = &payload[2 + topic_len..];
+                            if qos > 0 {
+                                let pkid = [rest[0], rest[1]];
+                                rest = &rest[2..];
+                                mqtt_wire::write(
+                                    &mut stream,
+                                    &mqtt_wire::encode(0x40, &[pkid[0], pkid[1]]),
+                                )
+                                .await;
+                            }
+                            published
+                                .lock()
+                                .unwrap()
+                                .push((topic, String::from_utf8_lossy(rest).to_string()));
+                        }
+                        4 => {
+                            // PUBACK from the client (manual ack arrived)
+                            puback_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        12 => {
+                            // PINGREQ -> PINGRESP
+                            mqtt_wire::write(&mut stream, &mqtt_wire::encode(0xD0, &[])).await;
+                        }
+                        14 => return, // DISCONNECT
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    format!("tcp://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mqtt_output_waits_for_broker_puback() {
+    let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = spawn_mqtt_broker(
+        Vec::new(),
+        published.clone(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await;
+
+    let config = format!(
+        r#"
+input:
+  generate:
+    json: {{host: n1, temp: 21}}
+    interval: 0s
+output:
+  mqtt:
+    url: {url}
+    topic: "telemetry/${{data:host}}"
+    qos: 1
+"#
+    );
+    tokio::task::spawn_blocking(move || run_stream(&config))
+        .await
+        .unwrap();
+
+    // write() waited for the PUBACK, so by exit the broker must have it.
+    let published = published.lock().unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].0, "telemetry/n1", "topic interpolated");
+    let body: serde_json::Value = serde_json::from_str(&published[0].1).unwrap();
+    assert_eq!(body["temp"], 21);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mqtt_input_acks_after_delivery() {
+    let puback_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let url = spawn_mqtt_broker(
+        vec![("sensors/rack1", r#"{"temp":19}"#.to_string())],
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        puback_seen.clone(),
+    )
+    .await;
+
+    let (config_path, _f) = write_temp_config(&format!(
+        "input:\n  mqtt:\n    url: {url}\n    topics: [\"sensors/#\"]\n    qos: 1\noutput:\n  stdout: {{}}\n"
+    ));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bento-rs"))
+        .args(["run", &config_path])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let line = tokio::task::spawn_blocking(move || {
+        use std::io::BufRead;
+        let mut line = String::new();
+        std::io::BufReader::new(stdout)
+            .read_line(&mut line)
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    })
+    .await
+    .unwrap();
+
+    // The manual PUBACK follows delivery; give it a moment to arrive.
+    let mut acked = false;
+    for _ in 0..100 {
+        if puback_seen.load(std::sync::atomic::Ordering::SeqCst) {
+            acked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&config_path);
+
+    assert_eq!(line["data"]["temp"], 19);
+    assert_eq!(line["meta"]["topic"], "sensors/rack1");
+    assert_eq!(line["meta"]["input_type"], "mqtt");
+    assert!(
+        acked,
+        "PUBACK should arrive after the message was delivered"
+    );
+}

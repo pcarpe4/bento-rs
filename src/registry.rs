@@ -74,6 +74,8 @@ impl Registry {
         };
 
         r.register_stream_input("http_server", crate::inputs::http_server::new);
+        r.register_stream_input("mqtt", crate::inputs::mqtt::new);
+        r.register_stream_input("nats", crate::inputs::nats::new);
         r.register_stream_input("stdin", crate::inputs::stdin::new);
 
         r.register_input("file", crate::inputs::file::new);
@@ -100,6 +102,8 @@ impl Registry {
         r.register_output("broker", crate::outputs::broker::new);
         r.register_output("discard", crate::outputs::discard::new);
         r.register_output("file", crate::outputs::file::new);
+        r.register_output("mqtt", crate::outputs::mqtt::new);
+        r.register_output("nats", crate::outputs::nats::new);
         r.register_output("stdout", crate::outputs::stdout::new);
         r.register_output("switch", crate::outputs::switch::new);
         r.register_output("http_client", crate::outputs::http_client::new);

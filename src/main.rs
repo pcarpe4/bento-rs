@@ -16,6 +16,7 @@ mod inputs;
 mod manager;
 mod message;
 mod metrics;
+mod nats;
 mod outputs;
 mod processors;
 mod registry;

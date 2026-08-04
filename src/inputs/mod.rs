@@ -6,6 +6,8 @@ pub mod file;
 pub mod generate;
 pub mod http_client;
 pub mod http_server;
+pub mod mqtt;
+pub mod nats;
 pub mod openshift_oc;
 pub mod redfish;
 pub mod stdin;

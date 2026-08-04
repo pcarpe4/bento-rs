@@ -73,6 +73,8 @@ is an independent stream named by its file stem, polled on its own interval.
 | `generate`     | Emits a static JSON document per poll (testing/heartbeat) |
 | `http_client`  | Polls JSON HTTP/REST endpoints (basic auth, custom headers) |
 | `http_server`  | *streaming* — receives POSTed JSON; responds 200 only after delivery |
+| `mqtt`         | *streaming* — subscribes to MQTT topics; QoS 1 PUBACK held until delivery |
+| `nats`         | *streaming* — subscribes to a core-NATS subject (queue groups supported) |
 | `redfish`      | BMC hardware inventory via Redfish (Dell iDRAC, HPE iLO, ...) with collection expansion |
 | `openshift_oc` | OpenShift/Kubernetes resources via the `oc`/`kubectl` CLI |
 | `stdin`        | *streaming* — one message per line until EOF (pipe filter) |
@@ -118,6 +120,8 @@ don't take `batching`; they already deliver one batch per poll.
 | `broker`      | Fan out every batch to a list of child outputs |
 | `discard`     | Drop everything (side-effect-only pipelines) |
 | `file`        | Append JSON lines to a file |
+| `mqtt`        | Publish per message (interpolated topic); QoS 1 waits for the broker's ack |
+| `nats`        | Publish per message to a core-NATS subject (interpolated) |
 | `stdout`      | JSON lines |
 | `switch`      | Route each message to the first case whose Bloblang `check` matches |
 | `http_client` | POST batches as JSON |
@@ -139,6 +143,33 @@ retries the whole batch (at-least-once per child, as with `broker`).
 
 `log` and `http` templates interpolate `${meta:key}` and `${data:path}`
 anywhere in the string.
+
+## Broker connectors
+
+```yaml
+input:
+  mqtt:
+    url: tcp://broker.example.com:1883
+    topics: ["sensors/#"]
+    qos: 1                     # PUBACK sent only after delivery downstream
+output:
+  nats:
+    url: nats://nats.example.com:4222
+    subject: "telemetry.${data:host}"
+```
+
+The `mqtt` connectors use the pure-Rust `rumqttc` client. With `qos: 1`
+the input holds each message's PUBACK until the engine confirms delivery
+(unacknowledged messages are redelivered by the broker), and the output's
+write only succeeds once the broker has acknowledged every publish in the
+batch — so the engine's retries give end-to-end at-least-once.
+
+The `nats` connectors speak the core-NATS text protocol directly (no
+client dependency, plaintext TCP). Core NATS is fire-and-forget: the
+input carries no upstream acks (pair it with a `buffer` for durability)
+and a successful publish means the bytes reached the server. Queue groups
+are supported for load-balanced consumption; JetStream and TLS are not
+yet.
 
 ## Caches & rate limits
 
@@ -206,13 +237,16 @@ t.uppercase())` — parameters shadow outer `let`s); `meta()`, `env()`,
 `lowercase`, `trim`, `contains`, `has_prefix/suffix`, `replace_all`,
 `split`, `slice`, `parse_json`, `length`, `join`, `index`, `sum`,
 `sort`, `unique`, `flatten`, `keys`, `values`, `get`, `exists`, `merge`,
-`without`, `floor/ceil/round/abs`, `string/number/bool/type`, and
-`catch`/`or` for error and null fallbacks. If `root` is never assigned
-the payload passes through unchanged. Single Bloblang expressions also
-power the `switch` output's `check` fields.
+`without`, `floor/ceil/round/abs`, `string/number/bool/type`,
+`catch`/`or` for error and null fallbacks, regexes (`re_match`,
+`re_find_all`, `re_replace_all` with `$1` capture groups — escape
+backslashes in patterns: `"\\d+"`), and timestamps (`ts_unix` parses
+RFC 3339 to unix seconds, `ts_rfc3339` formats them back). If `root` is
+never assigned the payload passes through unchanged. Single Bloblang
+expressions also power the `switch` output's `check` fields.
 
-Not ported yet: regular expressions and timestamp parsing/formatting.
-Parse errors are caught by `bento-rs lint` with line numbers.
+Not ported yet: arbitrary strftime-style timestamp formats. Parse errors
+are caught by `bento-rs lint` with line numbers.
 
 Every message carries `meta.stream` and `meta.input_type` plus
 input-specific metadata. `${VAR}` in configs expands from the environment.
@@ -288,8 +322,7 @@ features not yet ported, roughly in intended order:
 - [x] **Streaming inputs** — ack-driven `StreamInput` trait landed, with
       `stdin` and `http_server`; file tailing and broker consumers to come
 - [x] **Bloblang** — a real subset via the `mapping` processor (see
-      above), including lambdas; regexes and timestamp methods still to
-      come
+      above), including lambdas, regexes and RFC 3339 timestamps
 - [x] **Streams REST API** — `--api` serves add/get/update/remove at
       `/streams[/{name}]`
 - [x] **Buffers** — durable segmented `file` buffer between input and
@@ -297,7 +330,9 @@ features not yet ported, roughly in intended order:
 - [x] **Batching controls** — count/period shaping on streaming inputs;
       byte-size and expression-based flushing to come
 - [x] **Metrics** — Prometheus `/metrics` + `/ping` via `--metrics`
-- [ ] **Broker connectors** — Kafka, NATS, AMQP, MQTT inputs/outputs
+- [x] **Broker connectors** — NATS (hand-rolled core protocol) and MQTT
+      (`rumqttc`) inputs/outputs; Kafka/AMQP left out until needed (heavy
+      dependencies)
 - [x] **Caches & rate limits** — labelled `memory` caches and `local`
       rate limits, shared within a stream (see above)
 - [x] **Output broker** — `broker` fan-out and Bloblang-checked `switch`
