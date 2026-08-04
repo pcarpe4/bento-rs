@@ -474,9 +474,56 @@ fn method(recv: &Expr, name: &str, args: &[Expr], ctx: &Ctx) -> Result<Val> {
             out
         }
 
+        ("re_match", Value::String(s)) => {
+            arity("re_match", args, 1)?;
+            let re = compiled_regex(&string_arg("re_match", &params[0])?)?;
+            Value::Bool(re.is_match(s))
+        }
+        ("re_find_all", Value::String(s)) => {
+            arity("re_find_all", args, 1)?;
+            let re = compiled_regex(&string_arg("re_find_all", &params[0])?)?;
+            Value::Array(
+                re.find_iter(s)
+                    .map(|found| Value::String(found.as_str().to_string()))
+                    .collect(),
+            )
+        }
+        ("re_replace_all", Value::String(s)) => {
+            arity("re_replace_all", args, 2)?;
+            let re = compiled_regex(&string_arg("re_replace_all", &params[0])?)?;
+            let replacement = string_arg("re_replace_all", &params[1])?;
+            Value::String(re.replace_all(s, replacement.as_str()).to_string())
+        }
+
+        ("ts_unix", Value::String(s)) => serde_json::json!(parse_rfc3339(s)?),
+        ("ts_rfc3339", Value::Number(_)) => Value::String(format_rfc3339(
+            recv.as_i64().context("ts_rfc3339 requires an integer")?,
+        )),
+
         _ => bail!("no method {name:?} on a {} value", type_name(&recv)),
     };
     Ok(Val::Json(result))
+}
+
+/// Compiles a regex, memoizing by pattern — mappings evaluate per message
+/// and almost always use literal patterns.
+fn compiled_regex(pattern: &str) -> Result<std::sync::Arc<regex::Regex>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<regex::Regex>>>> = OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().expect("regex cache lock poisoned");
+    if let Some(re) = cache.get(pattern) {
+        return Ok(re.clone());
+    }
+    let re =
+        Arc::new(regex::Regex::new(pattern).with_context(|| format!("invalid regex {pattern:?}"))?);
+    if cache.len() >= 256 {
+        cache.clear(); // crude bound; patterns are normally few and literal
+    }
+    cache.insert(pattern.to_string(), re.clone());
+    Ok(re)
 }
 
 /// Runs a lambda-taking array method: the lambda parameter becomes a
@@ -644,10 +691,87 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Formats the current time as UTC RFC 3339 without a date/time crate,
-/// via the classic days-from-civil inverse.
 fn rfc3339_now() -> String {
-    let secs = unix_now();
+    format_rfc3339(unix_now())
+}
+
+/// Parses an RFC 3339 timestamp ("2024-01-15T10:30:00Z", fractional
+/// seconds ignored, `±HH:MM` offsets honoured) into unix seconds.
+fn parse_rfc3339(s: &str) -> Result<i64> {
+    let s = s.trim();
+    let bad = || anyhow::anyhow!("cannot parse {s:?} as an RFC 3339 timestamp");
+
+    let (date, rest) = s.split_once(['T', 't', ' ']).ok_or_else(bad)?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts
+        .next()
+        .ok_or_else(bad)?
+        .parse()
+        .map_err(|_| bad())?;
+    let month: i64 = date_parts
+        .next()
+        .ok_or_else(bad)?
+        .parse()
+        .map_err(|_| bad())?;
+    let day: i64 = date_parts
+        .next()
+        .ok_or_else(bad)?
+        .parse()
+        .map_err(|_| bad())?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(bad());
+    }
+
+    // Split the time from the offset: trailing Z, or the last +/- sign.
+    let (time, offset_secs) = if let Some(time) = rest.strip_suffix(['Z', 'z']) {
+        (time, 0i64)
+    } else if let Some(sign_at) = rest.rfind(['+', '-']) {
+        let (time, offset) = rest.split_at(sign_at);
+        let sign = if offset.starts_with('-') { -1 } else { 1 };
+        let (oh, om) = offset[1..].split_once(':').ok_or_else(bad)?;
+        let oh: i64 = oh.parse().map_err(|_| bad())?;
+        let om: i64 = om.parse().map_err(|_| bad())?;
+        (time, sign * (oh * 3600 + om * 60))
+    } else {
+        return Err(bad());
+    };
+
+    let time = time.split_once('.').map(|(t, _)| t).unwrap_or(time);
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts
+        .next()
+        .ok_or_else(bad)?
+        .parse()
+        .map_err(|_| bad())?;
+    let minute: i64 = time_parts
+        .next()
+        .ok_or_else(bad)?
+        .parse()
+        .map_err(|_| bad())?;
+    let second: i64 = time_parts
+        .next()
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| bad())?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return Err(bad());
+    }
+
+    // Howard Hinnant's days_from_civil.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    Ok(days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs)
+}
+
+/// Formats unix seconds as UTC RFC 3339 without a date/time crate, via
+/// the classic days-from-civil inverse.
+fn format_rfc3339(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);

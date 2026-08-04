@@ -237,13 +237,16 @@ t.uppercase())` — parameters shadow outer `let`s); `meta()`, `env()`,
 `lowercase`, `trim`, `contains`, `has_prefix/suffix`, `replace_all`,
 `split`, `slice`, `parse_json`, `length`, `join`, `index`, `sum`,
 `sort`, `unique`, `flatten`, `keys`, `values`, `get`, `exists`, `merge`,
-`without`, `floor/ceil/round/abs`, `string/number/bool/type`, and
-`catch`/`or` for error and null fallbacks. If `root` is never assigned
-the payload passes through unchanged. Single Bloblang expressions also
-power the `switch` output's `check` fields.
+`without`, `floor/ceil/round/abs`, `string/number/bool/type`,
+`catch`/`or` for error and null fallbacks, regexes (`re_match`,
+`re_find_all`, `re_replace_all` with `$1` capture groups — escape
+backslashes in patterns: `"\\d+"`), and timestamps (`ts_unix` parses
+RFC 3339 to unix seconds, `ts_rfc3339` formats them back). If `root` is
+never assigned the payload passes through unchanged. Single Bloblang
+expressions also power the `switch` output's `check` fields.
 
-Not ported yet: regular expressions and timestamp parsing/formatting.
-Parse errors are caught by `bento-rs lint` with line numbers.
+Not ported yet: arbitrary strftime-style timestamp formats. Parse errors
+are caught by `bento-rs lint` with line numbers.
 
 Every message carries `meta.stream` and `meta.input_type` plus
 input-specific metadata. `${VAR}` in configs expands from the environment.
@@ -319,8 +322,7 @@ features not yet ported, roughly in intended order:
 - [x] **Streaming inputs** — ack-driven `StreamInput` trait landed, with
       `stdin` and `http_server`; file tailing and broker consumers to come
 - [x] **Bloblang** — a real subset via the `mapping` processor (see
-      above), including lambdas; regexes and timestamp methods still to
-      come
+      above), including lambdas, regexes and RFC 3339 timestamps
 - [x] **Streams REST API** — `--api` serves add/get/update/remove at
       `/streams[/{name}]`
 - [x] **Buffers** — durable segmented `file` buffer between input and
