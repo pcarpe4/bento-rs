@@ -113,8 +113,7 @@ impl VCenterSource {
     }
 
     async fn collect_with_session(&self, session: &str) -> Result<Vec<Message>> {
-        let mut batch = Vec::new();
-        for object_type in &self.cfg.object_types {
+        let futures = self.cfg.object_types.iter().map(|object_type| {
             let endpoint = OBJECT_TYPES
                 .iter()
                 .find(|(name, _)| name == object_type)
@@ -122,49 +121,62 @@ impl VCenterSource {
                 .expect("object types validated in constructor");
 
             let url = format!("{}{endpoint}", self.cfg.url);
-            let res = self
-                .client
-                .get(&url)
-                .header("vmware-api-session-id", session)
-                .send()
-                .await
-                .with_context(|| format!("request for {url} failed"))?;
-            if !res.status().is_success() {
-                bail!("request for {url} failed: status {}", res.status());
-            }
-            let items: Vec<serde_json::Value> = res
-                .json()
-                .await
-                .with_context(|| format!("failed to parse response for {url}"))?;
+            let client = self.client.clone();
 
-            for item in items {
-                let name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                // The identifier field varies by type: "vm", "host", ...
-                let moref = [
-                    "vm",
-                    "host",
-                    "datastore",
-                    "cluster",
-                    "resource_pool",
-                    "network",
-                    "datacenter",
-                ]
-                .iter()
-                .find_map(|key| item.get(*key)?.as_str().map(str::to_string));
+            async move {
+                let res = client
+                    .get(&url)
+                    .header("vmware-api-session-id", session)
+                    .send()
+                    .await
+                    .with_context(|| format!("request for {url} failed"))?;
+                if !res.status().is_success() {
+                    bail!("request for {url} failed: status {}", res.status());
+                }
+                let items: Vec<serde_json::Value> = res
+                    .json()
+                    .await
+                    .with_context(|| format!("failed to parse response for {url}"))?;
 
-                let mut msg = Message::new(item).with_meta("object_type", object_type.clone());
-                if let Some(name) = name {
-                    msg = msg.with_meta("name", name);
+                let mut batch = Vec::new();
+                for item in items {
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    // The identifier field varies by type: "vm", "host", ...
+                    let moref = [
+                        "vm",
+                        "host",
+                        "datastore",
+                        "cluster",
+                        "resource_pool",
+                        "network",
+                        "datacenter",
+                    ]
+                    .iter()
+                    .find_map(|key| item.get(*key)?.as_str().map(str::to_string));
+
+                    let mut msg = Message::new(item).with_meta("object_type", object_type.clone());
+                    if let Some(name) = name {
+                        msg = msg.with_meta("name", name);
+                    }
+                    if let Some(moref) = moref {
+                        msg = msg.with_meta("moref", moref);
+                    }
+                    batch.push(msg);
                 }
-                if let Some(moref) = moref {
-                    msg = msg.with_meta("moref", moref);
-                }
-                batch.push(msg);
+                Ok::<_, anyhow::Error>(batch)
             }
+        });
+
+        let results = futures::future::join_all(futures).await;
+
+        let mut final_batch = Vec::new();
+        for result in results {
+            final_batch.extend(result?);
         }
-        Ok(batch)
+
+        Ok(final_batch)
     }
 }
