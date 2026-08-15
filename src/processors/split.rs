@@ -33,10 +33,10 @@ pub fn new(
 impl Processor for SplitProcessor {
     async fn process(&self, batch: Vec<Message>) -> Result<Vec<Message>> {
         let mut out = Vec::new();
-        for msg in batch {
-            match super::get_path(&msg.data, &self.cfg.path) {
+        for mut msg in batch {
+            match super::get_path_mut(&mut msg.data, &self.cfg.path) {
                 Some(serde_json::Value::Array(items)) => {
-                    for item in items.clone() {
+                    for item in std::mem::take(items) {
                         let data = match item {
                             obj @ serde_json::Value::Object(_) => obj,
                             other => serde_json::json!({ "value": other }),
