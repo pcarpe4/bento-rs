@@ -408,7 +408,11 @@ impl Core {
 
         let mut pos = buffer.committed();
         loop {
-            let (batch, next) = match buffer.read_batch(pos, 500) {
+            let buf = buffer.clone();
+            let (batch, next) = match tokio::task::spawn_blocking(move || buf.read_batch(pos, 500))
+                .await
+                .expect("spawn_blocking failed")
+            {
                 Ok(read) => read,
                 Err(err) => {
                     error!("stream {:?} buffer read failed: {err:#}", self.name);
