@@ -65,6 +65,18 @@ pub(crate) fn get_path<'a>(
     Some(current)
 }
 
+/// Looks up a dot-separated path in a JSON value, returning a mutable reference.
+pub(crate) fn get_path_mut<'a>(
+    value: &'a mut serde_json::Value,
+    path: &str,
+) -> Option<&'a mut serde_json::Value> {
+    let mut current = value;
+    for segment in path.split('.') {
+        current = current.get_mut(segment)?;
+    }
+    Some(current)
+}
+
 /// Sets a dot-separated path in a JSON value, creating intermediate objects.
 pub(crate) fn set_path(value: &mut serde_json::Value, path: &str, new: serde_json::Value) {
     let mut current = value;
