@@ -222,3 +222,27 @@ impl Registry {
         self.outputs.keys().copied().collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::Resources;
+
+    #[test]
+    fn test_new_processor_unknown_error() {
+        let registry = Registry::builtin();
+        let cfg = serde_yaml::Value::Null;
+        let resources = Resources::default();
+
+        let result = registry.new_processor("non_existent_processor", &cfg, &resources);
+        assert!(result.is_err());
+
+        if let Err(err) = result {
+            assert!(err
+                .to_string()
+                .contains("unknown processor \"non_existent_processor\""));
+        } else {
+            panic!("Expected an error");
+        }
+    }
+}
